@@ -117,7 +117,7 @@ func (c *Client) refreshTokenIfNeeded() error {
 		// Check if token is expiring soon
 		timeUntilExpiry := time.Until(tokenExpiry)
 		if timeUntilExpiry > 0 && timeUntilExpiry < 5*time.Minute {
-			c.getLogger().Warn("token expiring soon", slog.Duration("time_until_expiry", timeUntilExpiry))
+			c.getLogger().Debug("token expiring soon", slog.Duration("time_until_expiry", timeUntilExpiry))
 		}
 		return nil
 	}
@@ -400,8 +400,8 @@ func (c *Client) GetReceipts(ctx context.Context, startDate, endDate, documentTy
 	if err := c.executeGraphQL(ctx, ReceiptsQuery, variables, &resultObject); err != nil {
 		// TODO: If this fallback is never hit over time, we can remove the array format code entirely.
 		// The array format may have been from API changes or incorrect assumptions during initial development.
-		// Monitor logs for the "🚨 ARRAY FALLBACK" message - if it never appears, delete this fallback code.
-		c.getLogger().Warn("🚨🚨🚨 OBJECT FORMAT FAILED - attempting ARRAY format fallback 🚨🚨🚨",
+		// Monitor debug logs for the "ARRAY FALLBACK" message - if it never appears, delete this fallback code.
+		c.getLogger().Debug("OBJECT FORMAT FAILED - attempting ARRAY format fallback",
 			slog.String("object_error", err.Error()),
 			slog.String("document_type", documentType))
 
@@ -417,7 +417,7 @@ func (c *Client) GetReceipts(ctx context.Context, startDate, endDate, documentTy
 		}
 
 		receiptCount := len(resultArray.ReceiptsWithCounts[0].Receipts)
-		c.getLogger().Warn("✅✅✅ ARRAY FALLBACK SUCCEEDED! Array format worked! (DO NOT DELETE THIS CODE) ✅✅✅",
+		c.getLogger().Debug("ARRAY FALLBACK SUCCEEDED! Array format worked! (DO NOT DELETE THIS CODE)",
 			slog.Int("receipt_count", receiptCount),
 			slog.String("document_type", documentType))
 		return &resultArray.ReceiptsWithCounts[0], nil

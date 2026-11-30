@@ -1,6 +1,6 @@
 # Costco Go Client
 
-[![Version](https://img.shields.io/badge/version-0.3.13-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.3.13)
+[![Version](https://img.shields.io/badge/version-0.3.14-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.3.14)
 
 A Go client library and CLI for accessing Costco order history and receipt data via their GraphQL API.
 
@@ -148,8 +148,8 @@ client := costco.NewClient(config)
 The client uses the following log levels:
 
 - `Info`: High-level operations (fetching orders, receipts, authentication success)
-- `Debug`: Detailed debugging information (API requests, token refresh)
-- `Warn`: Non-critical issues (token expiring soon, fallback behavior)
+- `Debug`: Detailed debugging information (API requests, token refresh, pre-expiry checks, response format fallbacks)
+- `Warn`: Actionable non-fatal issues (failed token persistence, GraphQL response errors, skipped receipt detail fetches)
 - `Error`: Error conditions (authentication failures, API errors)
 
 ### Structured Logging
