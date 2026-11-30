@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.14] - 2026-11-30
+
+### Changed
+- **Quieter default `Warn` logging**: Downgraded three non-actionable diagnostic messages in `pkg/costco/client.go` (`"token expiring soon"`, `"OBJECT FORMAT FAILED - attempting ARRAY format fallback"`, and `"ARRAY FALLBACK SUCCEEDED!..."`) from `Warn` to `Debug` so downstream CLI consumers running at default `WARN` level only see actionable warnings.
+
+[0.3.14]: https://github.com/eshaffer321/costco-go/compare/v0.3.13...v0.3.14
+
 ## [0.3.13] - 2026-09-21
 
 ### Fixed

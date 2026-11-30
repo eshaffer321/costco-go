@@ -544,3 +544,88 @@ func TestClientLoggerWithJSON(t *testing.T) {
 		assert.Contains(t, logEntry, "level", "Log entry should contain 'level' field")
 	}
 }
+
+func TestRefreshTokenIfNeeded_LogsExpiringSoonAtDebugNotWarn(t *testing.T) {
+	var warnBuf bytes.Buffer
+	warnLogger := slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	client := &Client{
+		config: Config{
+			Email:              "test@example.com",
+			WarehouseNumber:    "847",
+			TokenRefreshBuffer: 5 * time.Minute,
+		},
+		logger: warnLogger,
+		token: &TokenResponse{
+			IDToken:      generateTestJWT(time.Now().Add(2 * time.Minute).Unix()),
+			RefreshToken: "test-refresh-token",
+		},
+		tokenExpiry: time.Now().Add(2 * time.Minute),
+	}
+
+	require.NoError(t, client.refreshTokenIfNeeded())
+	assert.Empty(t, warnBuf.String(), "routine pre-expiry check must not emit WARN logs")
+
+	var debugBuf bytes.Buffer
+	client.logger = slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	require.NoError(t, client.refreshTokenIfNeeded())
+	assert.Contains(t, debugBuf.String(), "token expiring soon")
+}
+
+func TestGetReceipts_ArrayFallbackLogsAtDebugNotWarn(t *testing.T) {
+	cleanup := SetupTestConfig(t)
+	defer cleanup()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/graphql" {
+			response := GraphQLResponse{
+				Data: json.RawMessage(`{
+					"receiptsWithCounts": [
+						{
+							"inWarehouse": 1,
+							"receipts": [
+								{
+									"warehouseName": "Test Warehouse",
+									"receiptType": "In-Warehouse",
+									"transactionBarcode": "987654321",
+									"total": 42.50
+								}
+							]
+						}
+					]
+				}`),
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(response)
+		}
+	}))
+	defer server.Close()
+
+	var warnBuf bytes.Buffer
+	warnLogger := slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	client := NewClient(Config{
+		Email:           "test@example.com",
+		WarehouseNumber: "847",
+		Logger:          warnLogger,
+	})
+	client.httpClient = &http.Client{
+		Transport: &testTransport{baseURL: server.URL},
+	}
+	client.token = &TokenResponse{
+		IDToken: generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+	}
+	client.tokenExpiry = time.Now().Add(1 * time.Hour)
+
+	receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+	require.Len(t, receipts.Receipts, 1)
+	assert.Empty(t, warnBuf.String(), "successful array-format fallback must not emit WARN logs")
+
+	var debugBuf bytes.Buffer
+	client.logger = slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	_, err = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+	assert.Contains(t, debugBuf.String(), "attempting ARRAY format fallback")
+	assert.Contains(t, debugBuf.String(), "ARRAY FALLBACK SUCCEEDED")
+}
