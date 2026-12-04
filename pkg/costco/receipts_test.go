@@ -502,6 +502,29 @@ func TestNetDiscounts(t *testing.T) {
 		assert.InDelta(t, 10.00, netted[0].Amount, 0.001)
 	})
 
+	t.Run("/ MULTIPLE consecutive discounts summing to item price handle float precision at zero", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "2054962", ItemDescription01: "HOLIDAY DECO", ItemDepartmentNumber: 34, Amount: 10.00, Unit: 1},
+			{ItemNumber: "401401", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -7.90, Unit: -1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -2.10, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 0)
+		assert.Equal(t, 0.0, netted[0].Amount)
+	})
+
+	t.Run("/ MULTIPLE with unresolved explicit FrenchItemDescription1 stays orphaned instead of matching preceding item", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "222", ItemDescription01: "OTHER ITEM", ItemDepartmentNumber: 34, Amount: 20.00, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "/111", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 1)
+		assert.InDelta(t, 20.00, netted[0].Amount, 0.001)
+	})
+
 	t.Run("/ MULTIPLE without FrenchItemDescription1 does not match different department", func(t *testing.T) {
 		items := []ReceiptItem{
 			{ItemNumber: "1063232", ItemDescription01: "KS EGG WHITE", ItemDepartmentNumber: 17, Amount: 10.99, Unit: 1},

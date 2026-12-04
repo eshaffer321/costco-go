@@ -1,6 +1,9 @@
 package costco
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 // Receipt-related types for Costco warehouse and online receipts
 
@@ -199,14 +202,22 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 				continue
 			}
 		}
-		// 2. Guard "/ MULTIPLE" from fuzzy description matching and try positional fallback.
+		// 2. Guard "/ MULTIPLE" from fuzzy description matching and try positional fallback
+		// only when FrenchItemDescription1 does not specify an unresolved numeric parent.
 		if upperPrimary == "MULTIPLE" {
-			if prevIdx := prevNettedIdx[i]; prevIdx >= 0 {
-				prev := &netted[prevIdx]
-				deptOK := item.ItemDepartmentNumber == 0 || prev.ItemDepartmentNumber == 0 || item.ItemDepartmentNumber == prev.ItemDepartmentNumber
-				if deptOK && prev.Amount+item.Amount >= 0 {
-					prev.Amount += item.Amount
-					continue
+			if !isDigits(alt) {
+				if prevIdx := prevNettedIdx[i]; prevIdx >= 0 {
+					prev := &netted[prevIdx]
+					deptOK := item.ItemDepartmentNumber == 0 || prev.ItemDepartmentNumber == 0 || item.ItemDepartmentNumber == prev.ItemDepartmentNumber
+					remainderCents := math.Round((prev.Amount + item.Amount) * 100)
+					if deptOK && remainderCents >= 0 {
+						if remainderCents == 0 {
+							prev.Amount = 0
+						} else {
+							prev.Amount += item.Amount
+						}
+						continue
+					}
 				}
 			}
 			orphaned = append(orphaned, item)
