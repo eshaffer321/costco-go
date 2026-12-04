@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.15] - 2026-12-04
+
+### Fixed
+- **`NetDiscounts` & `GetParentItemNumber` support for `/ MULTIPLE` and `FrenchItemDescription1`**: Costco multi-SKU instant savings coupons emit `"/ MULTIPLE"` in `ItemDescription01` while placing the purchased parent item number (e.g., `"/2054962"`) in `FrenchItemDescription1`. `GetParentItemNumber` now falls back to numeric item references in `FrenchItemDescription1`, and `NetDiscounts` matches `FrenchItemDescription1` by item number before description fallbacks, guards `"/ MULTIPLE"` against false description matches, and falls back to the immediately preceding same-department item when `FrenchItemDescription1` is absent.
+
+[0.3.15]: https://github.com/eshaffer321/costco-go/compare/v0.3.14...v0.3.15
+
 ## [0.3.14] - 2026-11-30
 
 ### Changed

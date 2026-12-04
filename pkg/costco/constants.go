@@ -2,7 +2,7 @@ package costco
 
 // Library Version
 const (
-	Version = "0.3.14"
+	Version = "0.3.15"
 )
 
 // API Endpoints
