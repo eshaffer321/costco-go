@@ -181,7 +181,10 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 		}
 	}
 
-	// Apply discounts.
+	// Apply explicit and description-matched discounts first; defer unreferenced
+	// "/ MULTIPLE" positional discounts until after all explicit allocations so
+	// positional safety checks reflect the remaining item balance.
+	var deferredPositional []int
 	for i, item := range items {
 		if !item.IsDiscount() {
 			continue
@@ -202,25 +205,13 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 				continue
 			}
 		}
-		// 2. Guard "/ MULTIPLE" from fuzzy description matching and try positional fallback
-		// only when FrenchItemDescription1 does not specify an unresolved numeric parent.
+		// 2. Guard "/ MULTIPLE" from fuzzy description matching.
 		if upperPrimary == "MULTIPLE" {
-			if !isDigits(alt) {
-				if prevIdx := prevNettedIdx[i]; prevIdx >= 0 {
-					prev := &netted[prevIdx]
-					deptOK := item.ItemDepartmentNumber == 0 || prev.ItemDepartmentNumber == 0 || item.ItemDepartmentNumber == prev.ItemDepartmentNumber
-					remainderCents := math.Round((prev.Amount + item.Amount) * 100)
-					if deptOK && remainderCents >= 0 {
-						if remainderCents == 0 {
-							prev.Amount = 0
-						} else {
-							prev.Amount += item.Amount
-						}
-						continue
-					}
-				}
+			if isDigits(alt) {
+				orphaned = append(orphaned, item)
+			} else {
+				deferredPositional = append(deferredPositional, i)
 			}
-			orphaned = append(orphaned, item)
 			continue
 		}
 		// 3. Exact description match.
@@ -269,6 +260,25 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 		} else {
 			orphaned = append(orphaned, item)
 		}
+	}
+
+	// Evaluate deferred "/ MULTIPLE" positional fallbacks against remaining item amounts.
+	for _, idx := range deferredPositional {
+		disc := items[idx]
+		if prevIdx := prevNettedIdx[idx]; prevIdx >= 0 {
+			prev := &netted[prevIdx]
+			deptOK := disc.ItemDepartmentNumber == 0 || prev.ItemDepartmentNumber == 0 || disc.ItemDepartmentNumber == prev.ItemDepartmentNumber
+			remainderCents := math.Round((prev.Amount + disc.Amount) * 100)
+			if deptOK && remainderCents >= 0 {
+				if remainderCents == 0 {
+					prev.Amount = 0
+				} else {
+					prev.Amount += disc.Amount
+				}
+				continue
+			}
+		}
+		orphaned = append(orphaned, disc)
 	}
 	return
 }

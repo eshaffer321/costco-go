@@ -547,6 +547,19 @@ func TestNetDiscounts(t *testing.T) {
 		assert.InDelta(t, 1.50, netted[0].Amount, 0.001)
 	})
 
+	t.Run("/ MULTIPLE positional fallback accounts for later explicit discount on same item", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "2054962", ItemDescription01: "HOLIDAY DECO", ItemDepartmentNumber: 34, Amount: 10.00, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -8.00, Unit: -1},
+			{ItemNumber: "401403", ItemDescription01: "/2054962", ItemDepartmentNumber: 34, Amount: -5.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 1)
+		assert.InDelta(t, 5.00, netted[0].Amount, 0.001)
+		assert.Equal(t, "401402", orphaned[0].ItemNumber)
+	})
+
 	t.Run("/ MULTIPLE without FrenchItemDescription1 does not fuzzy-match MULTIPLE VITAMIN", func(t *testing.T) {
 		items := []ReceiptItem{
 			{ItemNumber: "900001", ItemDescription01: "MULTIPLE VITAMIN", ItemDepartmentNumber: 20, Amount: 19.99, Unit: 1},
