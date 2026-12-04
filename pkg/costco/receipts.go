@@ -89,9 +89,31 @@ func (item *ReceiptItem) IsDiscount() bool {
 		strings.HasPrefix(item.ItemDescription01, "/")
 }
 
+func stripSlashRef(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "/") {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(trimmed, "/"))
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // GetParentItemNumber returns the item number this discount applies to.
 // For discount items with descriptions like "/1553261" or "/ 1857091" (with spaces),
-// this returns "1553261" or "1857091" respectively.
+// this returns "1553261" or "1857091" respectively. When ItemDescription01 is a
+// non-numeric token (e.g. "/ MULTIPLE" or "/STEELHEAD") and FrenchItemDescription1
+// holds a numeric item reference (e.g. "/2054962"), that item number is returned.
 // Returns empty string if this is not a discount item.
 //
 // Example:
@@ -104,20 +126,31 @@ func (item *ReceiptItem) GetParentItemNumber() string {
 	if !item.IsDiscount() {
 		return ""
 	}
-	return strings.TrimSpace(strings.TrimPrefix(item.ItemDescription01, "/"))
+	primary := stripSlashRef(item.ItemDescription01)
+	if !isDigits(primary) {
+		if alt := stripSlashRef(item.FrenchItemDescription1); isDigits(alt) {
+			return alt
+		}
+	}
+	return primary
 }
 
 // NetDiscounts applies discount line items to their parent items and returns the result.
 //
 // Costco receipts contain discount items whose ItemDescription01 starts with "/".
-// The part after "/" is either an item number (e.g. "/1553261") or a description
-// token (e.g. "/AAA BATTERY"). NetDiscounts matches each discount to its parent
-// using four strategies in order:
+// The part after "/" is either an item number (e.g. "/1553261"), a description
+// token (e.g. "/AAA BATTERY"), or "/ MULTIPLE" for multi-SKU instant savings promos
+// (where FrenchItemDescription1 often carries the purchased parent item number).
+// NetDiscounts matches each discount to its parent using these strategies in order:
 //
-//  1. Exact item-number match — "/1553261" → item number "1553261"
-//  2. Exact description match (case-insensitive) — "/AAA BATTERY" → item "AAA BATTERY"
-//  3. Substring/contains match (case-insensitive) — "/AAA BATTERY" → "AA/AAA BATTERY"
-//  4. Word-overlap match — picks the item whose description shares the most words
+//  1. Exact item-number match — ItemDescription01 (e.g. "/1553261") or
+//     FrenchItemDescription1 (e.g. "/2054962") → item number
+//  2. Positional fallback for "/ MULTIPLE" when no item number matched —
+//     immediately preceding non-discount item in the same department when
+//     applying the discount keeps its amount non-negative
+//  3. Exact description match (case-insensitive) — "/AAA BATTERY" → item "AAA BATTERY"
+//  4. Substring/contains match (case-insensitive) — "/AAA BATTERY" → "AA/AAA BATTERY"
+//  5. Word-overlap match — picks the item whose description shares the most words
 //     (≥3 chars) with the coupon reference. Handles cases like "/AAA BATTERY"
 //     matching "DURACELL AAA" via the shared token "AAA".
 //
@@ -131,43 +164,68 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 	}
 	byNumber := make(map[string]*entry)
 	byDesc := make(map[string]*entry)
+	prevNettedIdx := make([]int, len(items))
+	lastRegular := -1
 
-	for _, item := range items {
+	for i, item := range items {
+		prevNettedIdx[i] = lastRegular
 		if !item.IsDiscount() {
 			netted = append(netted, item)
-			e := &entry{idx: len(netted) - 1}
+			lastRegular = len(netted) - 1
+			e := &entry{idx: lastRegular}
 			byNumber[item.ItemNumber] = e
 			byDesc[strings.ToUpper(strings.TrimSpace(item.ItemDescription01))] = e
 		}
 	}
 
 	// Apply discounts.
-	for _, item := range items {
+	for i, item := range items {
 		if !item.IsDiscount() {
 			continue
 		}
-		ref := item.GetParentItemNumber()
-		upperRef := strings.ToUpper(ref)
+		primary := stripSlashRef(item.ItemDescription01)
+		upperPrimary := strings.ToUpper(primary)
+		alt := stripSlashRef(item.FrenchItemDescription1)
 
-		// 1. Item number match.
-		if e, ok := byNumber[ref]; ok {
+		// 1a. Item number match on ItemDescription01.
+		if e, ok := byNumber[primary]; ok {
 			netted[e.idx].Amount += item.Amount
 			continue
 		}
-		// 2. Exact description match.
-		if e, ok := byDesc[upperRef]; ok {
+		// 1b. Item number match on FrenchItemDescription1.
+		if alt != "" {
+			if e, ok := byNumber[alt]; ok {
+				netted[e.idx].Amount += item.Amount
+				continue
+			}
+		}
+		// 2. Guard "/ MULTIPLE" from fuzzy description matching and try positional fallback.
+		if upperPrimary == "MULTIPLE" {
+			if prevIdx := prevNettedIdx[i]; prevIdx >= 0 {
+				prev := &netted[prevIdx]
+				deptOK := item.ItemDepartmentNumber == 0 || prev.ItemDepartmentNumber == 0 || item.ItemDepartmentNumber == prev.ItemDepartmentNumber
+				if deptOK && prev.Amount+item.Amount >= 0 {
+					prev.Amount += item.Amount
+					continue
+				}
+			}
+			orphaned = append(orphaned, item)
+			continue
+		}
+		// 3. Exact description match.
+		if e, ok := byDesc[upperPrimary]; ok {
 			netted[e.idx].Amount += item.Amount
 			continue
 		}
-		// 3. Substring/contains match.
+		// 4. Substring/contains match.
 		// Forward direction (desc contains ref) is preferred and unambiguous.
 		// Reverse direction (ref contains desc) is also accepted but only when the
 		// description is at least half the length of the reference, so a very short
 		// item description can't vacuously match a long coupon token.
 		matched := false
 		for desc, e := range byDesc {
-			forward := strings.Contains(desc, upperRef)
-			reverse := strings.Contains(upperRef, desc) && len(desc) >= len(upperRef)/2
+			forward := strings.Contains(desc, upperPrimary)
+			reverse := strings.Contains(upperPrimary, desc) && len(desc) >= len(upperPrimary)/2
 			if forward || reverse {
 				netted[e.idx].Amount += item.Amount
 				matched = true
@@ -177,10 +235,10 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 		if matched {
 			continue
 		}
-		// 4. Word-overlap match: score each candidate by how many significant words
+		// 5. Word-overlap match: score each candidate by how many significant words
 		// (≥3 chars) from the coupon reference appear in the item description.
 		// Pick the highest-scoring candidate; ties keep the first encountered.
-		refWords := strings.Fields(upperRef)
+		refWords := strings.Fields(upperPrimary)
 		bestIdx := -1
 		bestScore := 0
 		for desc, e := range byDesc {

@@ -168,6 +168,50 @@ func TestReceiptItem_GetParentItemNumber(t *testing.T) {
 			},
 			expected: "1569515", // Should trim all whitespace
 		},
+		{
+			name: "/ MULTIPLE falls back to numeric FrenchItemDescription1",
+			item: ReceiptItem{
+				ItemNumber:             "401402",
+				ItemDescription01:      "/ MULTIPLE",
+				FrenchItemDescription1: "/2054962",
+				Amount:                 -2.00,
+				Unit:                   -1,
+			},
+			expected: "2054962",
+		},
+		{
+			name: "description discount falls back to numeric FrenchItemDescription1",
+			item: ReceiptItem{
+				ItemNumber:             "391675",
+				ItemDescription01:      "/STEELHEAD",
+				FrenchItemDescription1: "/17313",
+				Amount:                 -5.00,
+				Unit:                   -1,
+			},
+			expected: "17313",
+		},
+		{
+			name: "non-numeric FrenchItemDescription1 does not override ItemDescription01",
+			item: ReceiptItem{
+				ItemNumber:             "999001",
+				ItemDescription01:      "/AAA BATTERY",
+				FrenchItemDescription1: "/PILE AAA",
+				Amount:                 -2.50,
+				Unit:                   -1,
+			},
+			expected: "AAA BATTERY",
+		},
+		{
+			name: "spaced item number in ItemDescription01 with matching FrenchItemDescription1",
+			item: ReceiptItem{
+				ItemNumber:             "363581",
+				ItemDescription01:      "/ 1857091",
+				FrenchItemDescription1: "/1857091",
+				Amount:                 -2.90,
+				Unit:                   -1,
+			},
+			expected: "1857091",
+		},
 	}
 
 	for _, tt := range tests {
@@ -403,5 +447,93 @@ func TestNetDiscounts(t *testing.T) {
 				assert.InDelta(t, 15.99, item.Amount, 0.001, "DURACELL AA should be unaffected (no word overlap)")
 			}
 		}
+	})
+
+	t.Run("applies / MULTIPLE discount via FrenchItemDescription1 item number", func(t *testing.T) {
+		// Real receipt (barcode 21134300800682611201014):
+		//   item_number=2054962  dept=34  desc01="HOLIDAY DECO"
+		//   item_number=401402   dept=34  desc01="/ MULTIPLE"  frenchItemDescription1="/2054962"
+		items := []ReceiptItem{
+			{ItemNumber: "2054962", ItemDescription01: "HOLIDAY DECO", ItemDepartmentNumber: 34, Amount: 9.99, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "/2054962", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 7.99, netted[0].Amount, 0.001)
+		assert.Equal(t, "HOLIDAY DECO", netted[0].ItemDescription01)
+	})
+
+	t.Run("disambiguates description coupon via FrenchItemDescription1 item number", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "18978", ItemDescription01: "KS SALMON", ItemDepartmentNumber: 19, Amount: 16.74, Unit: 1},
+			{ItemNumber: "10579", ItemDescription01: "WILD SALMON", ItemDepartmentNumber: 61, Amount: 34.28, Unit: 1},
+			{ItemNumber: "394634", ItemDescription01: "/SALMON", FrenchItemDescription1: "/10579", ItemDepartmentNumber: 61, Amount: -6.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 2)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 16.74, netted[0].Amount, 0.001)
+		assert.InDelta(t, 28.28, netted[1].Amount, 0.001)
+	})
+
+	t.Run("/ MULTIPLE without FrenchItemDescription1 falls back to preceding same-department item", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "1063232", ItemDescription01: "KS EGG WHITE", ItemDepartmentNumber: 17, Amount: 10.99, Unit: 1},
+			{ItemNumber: "2054962", ItemDescription01: "HOLIDAY DECO", ItemDepartmentNumber: 34, Amount: 9.99, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 2)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 10.99, netted[0].Amount, 0.001)
+		assert.InDelta(t, 7.99, netted[1].Amount, 0.001)
+	})
+
+	t.Run("/ MULTIPLE without FrenchItemDescription1 after stacked discount skips discount line", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "2054962", ItemDescription01: "HOLIDAY DECO", ItemDepartmentNumber: 34, Amount: 15.00, Unit: 1},
+			{ItemNumber: "401000", ItemDescription01: "/2054962", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -3.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 10.00, netted[0].Amount, 0.001)
+	})
+
+	t.Run("/ MULTIPLE without FrenchItemDescription1 does not match different department", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "1063232", ItemDescription01: "KS EGG WHITE", ItemDepartmentNumber: 17, Amount: 10.99, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 1)
+		assert.InDelta(t, 10.99, netted[0].Amount, 0.001)
+	})
+
+	t.Run("/ MULTIPLE without FrenchItemDescription1 does not drive preceding item negative", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "2054962", ItemDescription01: "HOLIDAY DECO", ItemDepartmentNumber: 34, Amount: 1.50, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 1)
+		assert.Len(t, orphaned, 1)
+		assert.InDelta(t, 1.50, netted[0].Amount, 0.001)
+	})
+
+	t.Run("/ MULTIPLE without FrenchItemDescription1 does not fuzzy-match MULTIPLE VITAMIN", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "900001", ItemDescription01: "MULTIPLE VITAMIN", ItemDepartmentNumber: 20, Amount: 19.99, Unit: 1},
+			{ItemNumber: "1063232", ItemDescription01: "KS EGG WHITE", ItemDepartmentNumber: 17, Amount: 10.99, Unit: 1},
+			{ItemNumber: "401402", ItemDescription01: "/ MULTIPLE", FrenchItemDescription1: "", ItemDepartmentNumber: 34, Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 2)
+		assert.Len(t, orphaned, 1)
+		assert.InDelta(t, 19.99, netted[0].Amount, 0.001)
+		assert.InDelta(t, 10.99, netted[1].Amount, 0.001)
 	})
 }
