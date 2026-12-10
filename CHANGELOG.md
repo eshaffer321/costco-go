@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.16] - 2026-12-09
+
+### Fixed
+- **OAuth B2C Policy Update & Dynamic Resolution**: Updated the default `TokenEndpoint` from B2C policy `b2c_1a_sso_wcs_signup_signin_209` to `b2c_1a_sso_wcs_signup_signin_221` to fix `AADB2C90088` token refresh failures. Token refresh now also derives the issuing B2C policy dynamically from the `id_token`'s `tfp` or `acr` claim (strictly validated against Azure AD B2C policy identifiers, falling back to `TokenEndpoint`), keeping existing `_209` tokens working and automatically following future Costco policy bumps.
+
+[0.3.16]: https://github.com/eshaffer321/costco-go/compare/v0.3.15...v0.3.16
+
 ## [0.3.15] - 2026-12-04
 
 ### Fixed
