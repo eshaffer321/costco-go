@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -131,12 +133,59 @@ func (c *Client) refreshTokenIfNeeded() error {
 	return fmt.Errorf("no valid tokens available. Run 'costco-cli -cmd import-token' to import tokens from your browser")
 }
 
+const maxB2CPolicyLength = 140
+
+// validB2CPolicy matches Azure AD B2C user flow (b2c_1_*) and custom policy (b2c_1a_*) IDs.
+// Enforcing a strict allowlist prevents path traversal or URL injection from unverified JWT claims.
+var validB2CPolicy = regexp.MustCompile(`^b2c_1a?_[a-z0-9_-]+$`)
+
+func extractB2CPolicy(idToken string) string {
+	if idToken == "" {
+		return ""
+	}
+
+	claims := jwt.MapClaims{}
+	if _, _, err := new(jwt.Parser).ParseUnverified(idToken, claims); err != nil {
+		return ""
+	}
+
+	for _, key := range []string{"tfp", "acr"} {
+		raw, isStr := claims[key].(string)
+		if !isStr {
+			continue
+		}
+		policy := strings.ToLower(raw)
+		if len(policy) <= maxB2CPolicyLength && validB2CPolicy.MatchString(policy) {
+			return policy
+		}
+	}
+
+	return ""
+}
+
+func tokenEndpointForIDToken(idToken string) string {
+	if policy := extractB2CPolicy(idToken); policy != "" {
+		return tokenEndpointBase + "/" + policy + "/oauth2/v2.0/token"
+	}
+	return TokenEndpoint
+}
+
 func (c *Client) refreshToken() error {
 	c.getLogger().Debug("refreshing token")
 
 	c.mu.RLock()
-	refreshToken := c.token.RefreshToken
+	var refreshToken, idToken string
+	if c.token != nil {
+		refreshToken = c.token.RefreshToken
+		idToken = c.token.IDToken
+	}
 	c.mu.RUnlock()
+
+	if refreshToken == "" {
+		return fmt.Errorf("no refresh token available. Run 'costco-cli -cmd import-token' to import tokens from your browser")
+	}
+
+	endpoint := tokenEndpointForIDToken(idToken)
 
 	data := url.Values{}
 	data.Set("client_id", ClientID)
@@ -150,7 +199,7 @@ func (c *Client) refreshToken() error {
 	data.Set("client-request-id", generateUUID())
 	data.Set("refresh_token", refreshToken)
 
-	req, err := http.NewRequest("POST", TokenEndpoint, bytes.NewBufferString(data.Encode()))
+	req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(data.Encode()))
 	if err != nil {
 		c.getLogger().Error("failed to create refresh request", slog.String("error", err.Error()))
 		return fmt.Errorf("creating refresh request: %w", err)
@@ -165,7 +214,7 @@ func (c *Client) refreshToken() error {
 	req.Header.Set("Referer", "https://www.costco.com/")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36")
 
-	c.getLogger().Debug("sending refresh request", slog.String("endpoint", TokenEndpoint), slog.String("method", "POST"))
+	c.getLogger().Debug("sending refresh request", slog.String("endpoint", endpoint), slog.String("method", "POST"))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.getLogger().Error("refresh request failed", slog.String("error", err.Error()))

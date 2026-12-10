@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -298,10 +299,10 @@ type testTransport struct {
 func (t *testTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Replace the host with our test server
 	testURL := t.baseURL
-	switch req.URL.Path {
-	case "/e0714dd4-784d-46d6-a278-3e29553483eb/b2c_1a_sso_wcs_signup_signin_201/oauth2/v2.0/token":
+	switch {
+	case strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token"):
 		testURL += "/oauth2/v2.0/token"
-	case "/ebusiness/order/v1/orders/graphql":
+	case req.URL.Path == "/ebusiness/order/v1/orders/graphql":
 		testURL += "/graphql"
 	default:
 		testURL += req.URL.Path
@@ -628,4 +629,345 @@ func TestGetReceipts_ArrayFallbackLogsAtDebugNotWarn(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, debugBuf.String(), "attempting ARRAY format fallback")
 	assert.Contains(t, debugBuf.String(), "ARRAY FALLBACK SUCCEEDED")
+}
+
+func generateTestJWTWithClaims(t *testing.T, claims map[string]interface{}) string {
+	t.Helper()
+	payloadBytes, err := json.Marshal(claims)
+	require.NoError(t, err)
+	return "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QiLCJ0eXAiOiJKV1QifQ." +
+		base64Encode(string(payloadBytes)) +
+		".signature"
+}
+
+type roundTripFunc func(req *http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestTokenEndpointConstant(t *testing.T) {
+	assert.Equal(t,
+		"https://signin.costco.com/e0714dd4-784d-46d6-a278-3e29553483eb/b2c_1a_sso_wcs_signup_signin_221/oauth2/v2.0/token",
+		TokenEndpoint,
+	)
+}
+
+func TestTokenEndpointForIDToken(t *testing.T) {
+	const (
+		baseURL  = "https://signin.costco.com/e0714dd4-784d-46d6-a278-3e29553483eb"
+		suffix   = "/oauth2/v2.0/token"
+		expClaim = int64(1800000000)
+	)
+
+	maxLenPolicy := "B2C_1A_" + strings.Repeat("a", 133)  // 140 chars total
+	tooLongPolicy := "B2C_1A_" + strings.Repeat("a", 134) // 141 chars total
+
+	tests := []struct {
+		name     string
+		idToken  string
+		expected string
+	}{
+		{
+			name: "acr claim with current 221 policy normalized to lowercase",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_SSO_WCS_signup_signin_221",
+			}),
+			expected: baseURL + "/b2c_1a_sso_wcs_signup_signin_221" + suffix,
+		},
+		{
+			name: "acr claim preserves existing 209 policy for previously imported tokens",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_SSO_WCS_signup_signin_209",
+			}),
+			expected: baseURL + "/b2c_1a_sso_wcs_signup_signin_209" + suffix,
+		},
+		{
+			name: "acr claim follows future policy bump",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_SSO_WCS_signup_signin_250",
+			}),
+			expected: baseURL + "/b2c_1a_sso_wcs_signup_signin_250" + suffix,
+		},
+		{
+			name: "built-in B2C_1 user flow with hyphen",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1_SSO-WCS_signin_221",
+			}),
+			expected: baseURL + "/b2c_1_sso-wcs_signin_221" + suffix,
+		},
+		{
+			name: "tfp claim used when acr is absent",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"tfp": "B2C_1A_SSO_WCS_signup_signin_230",
+			}),
+			expected: baseURL + "/b2c_1a_sso_wcs_signup_signin_230" + suffix,
+		},
+		{
+			name: "tfp takes precedence over acr when both are present",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"tfp": "B2C_1A_SSO_WCS_signup_signin_221",
+				"acr": "B2C_1A_SSO_WCS_signup_signin_209",
+			}),
+			expected: baseURL + "/b2c_1a_sso_wcs_signup_signin_221" + suffix,
+		},
+		{
+			name: "falls back to acr when tfp is empty or invalid",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"tfp": "",
+				"acr": "B2C_1A_SSO_WCS_signup_signin_221",
+			}),
+			expected: baseURL + "/b2c_1a_sso_wcs_signup_signin_221" + suffix,
+		},
+		{
+			name: "accepts policy at exact 140-character Azure B2C limit",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": maxLenPolicy,
+			}),
+			expected: baseURL + "/" + strings.ToLower(maxLenPolicy) + suffix,
+		},
+		{
+			name: "rejects policy exceeding 140-character limit",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": tooLongPolicy,
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "ignores non-B2C generic OIDC acr value",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "1",
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "ignores non-string acr and tfp claims",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"tfp": 221,
+				"acr": []string{"B2C_1A_SSO_WCS_signup_signin_221"},
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "falls back when neither tfp nor acr is present",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name:     "falls back on empty id_token",
+			idToken:  "",
+			expected: TokenEndpoint,
+		},
+		{
+			name:     "falls back on malformed id_token",
+			idToken:  "not-a-valid-jwt",
+			expected: TokenEndpoint,
+		},
+		{
+			name: "rejects path traversal in acr",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_evil/../../other",
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "rejects query string injection in acr",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_evil?foo=bar",
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "rejects fragment injection in acr",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_evil#frag",
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "rejects percent-encoded characters in acr",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_evil%2fbar",
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "rejects whitespace in acr",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_evil policy",
+			}),
+			expected: TokenEndpoint,
+		},
+		{
+			name: "rejects bare prefix with no policy suffix",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": expClaim,
+				"acr": "B2C_1A_",
+			}),
+			expected: TokenEndpoint,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, tokenEndpointForIDToken(tc.idToken))
+		})
+	}
+}
+
+func TestRefreshToken_UsesPolicyFromIDToken(t *testing.T) {
+	const baseURL = "https://signin.costco.com/e0714dd4-784d-46d6-a278-3e29553483eb"
+
+	tests := []struct {
+		name            string
+		idToken         string
+		expectedURL     string
+		responseIDToken string
+	}{
+		{
+			name: "refreshes _221 token against _221 endpoint",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(-1 * time.Hour).Unix(),
+				"acr": "B2C_1A_SSO_WCS_signup_signin_221",
+			}),
+			expectedURL: baseURL + "/b2c_1a_sso_wcs_signup_signin_221/oauth2/v2.0/token",
+			responseIDToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(2 * time.Hour).Unix(),
+				"acr": "B2C_1A_SSO_WCS_signup_signin_221",
+			}),
+		},
+		{
+			name: "refreshes existing _209 token against _209 endpoint",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(-1 * time.Hour).Unix(),
+				"acr": "B2C_1A_SSO_WCS_signup_signin_209",
+			}),
+			expectedURL: baseURL + "/b2c_1a_sso_wcs_signup_signin_209/oauth2/v2.0/token",
+			responseIDToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(2 * time.Hour).Unix(),
+				"acr": "B2C_1A_SSO_WCS_signup_signin_209",
+			}),
+		},
+		{
+			name: "refreshes future _235 token via tfp claim",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(-1 * time.Hour).Unix(),
+				"tfp": "B2C_1A_SSO_WCS_signup_signin_235",
+			}),
+			expectedURL: baseURL + "/b2c_1a_sso_wcs_signup_signin_235/oauth2/v2.0/token",
+			responseIDToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(2 * time.Hour).Unix(),
+				"tfp": "B2C_1A_SSO_WCS_signup_signin_235",
+			}),
+		},
+		{
+			name:            "falls back to default TokenEndpoint when id_token lacks policy claim",
+			idToken:         generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+			expectedURL:     TokenEndpoint,
+			responseIDToken: generateTestJWT(time.Now().Add(2 * time.Hour).Unix()),
+		},
+		{
+			name: "falls back to default TokenEndpoint when acr contains injection attempt",
+			idToken: generateTestJWTWithClaims(t, map[string]interface{}{
+				"exp": time.Now().Add(-1 * time.Hour).Unix(),
+				"acr": "B2C_1A_evil/../../steal",
+			}),
+			expectedURL:     TokenEndpoint,
+			responseIDToken: generateTestJWT(time.Now().Add(2 * time.Hour).Unix()),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanup := SetupTestConfig(t)
+			defer cleanup()
+
+			var capturedURL string
+			var debugBuf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			client := &Client{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						capturedURL = req.URL.String()
+						require.Equal(t, http.MethodPost, req.Method)
+						require.NoError(t, req.ParseForm())
+						assert.Equal(t, RefreshGrantType, req.Form.Get("grant_type"))
+						assert.Equal(t, "old-refresh-token", req.Form.Get("refresh_token"))
+
+						respBytes, err := json.Marshal(TokenResponse{
+							IDToken:               tc.responseIDToken,
+							TokenType:             "Bearer",
+							RefreshToken:          "new-refresh-token",
+							RefreshTokenExpiresIn: 7776000,
+						})
+						require.NoError(t, err)
+
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(bytes.NewReader(respBytes)),
+						}, nil
+					}),
+				},
+				config: Config{
+					Email:              "test@example.com",
+					WarehouseNumber:    "847",
+					TokenRefreshBuffer: 5 * time.Minute,
+				},
+				logger: logger,
+				token: &TokenResponse{
+					IDToken:      tc.idToken,
+					RefreshToken: "old-refresh-token",
+				},
+				tokenExpiry: time.Now().Add(-1 * time.Hour),
+			}
+
+			err := client.refreshToken()
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expectedURL, capturedURL)
+			assert.Equal(t, "new-refresh-token", client.token.RefreshToken)
+			assert.Equal(t, tc.responseIDToken, client.token.IDToken)
+			assert.Contains(t, debugBuf.String(), tc.expectedURL, "debug log should record the resolved refresh endpoint")
+		})
+	}
+}
+
+func TestRefreshToken_NoRefreshTokenReturnsError(t *testing.T) {
+	cleanup := SetupTestConfig(t)
+	defer cleanup()
+
+	called := false
+	client := &Client{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				called = true
+				return nil, fmt.Errorf("unexpected HTTP call")
+			}),
+		},
+	}
+
+	err := client.refreshToken()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no refresh token available")
+	assert.False(t, called, "should not make HTTP request when refresh token is missing")
 }

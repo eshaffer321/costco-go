@@ -2,13 +2,15 @@ package costco
 
 // Library Version
 const (
-	Version = "0.3.15"
+	Version = "0.3.16"
 )
 
 // API Endpoints
 const (
-	TokenEndpoint   = "https://signin.costco.com/e0714dd4-784d-46d6-a278-3e29553483eb/b2c_1a_sso_wcs_signup_signin_209/oauth2/v2.0/token"
-	GraphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
+	tokenEndpointBase = "https://signin.costco.com/e0714dd4-784d-46d6-a278-3e29553483eb"
+	defaultB2CPolicy  = "b2c_1a_sso_wcs_signup_signin_221"
+	TokenEndpoint     = tokenEndpointBase + "/" + defaultB2CPolicy + "/oauth2/v2.0/token"
+	GraphQLEndpoint   = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
 )
 
 // OAuth2/OIDC Configuration
