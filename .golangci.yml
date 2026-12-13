@@ -16,6 +16,7 @@ linters:
     - gocritic
     - gosimple
     - unused
+    - errorlint
 
 linters-settings:
   gofmt:

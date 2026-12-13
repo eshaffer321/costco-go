@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,7 +311,7 @@ func (t *testTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		testURL += req.URL.Path
 	}
 
-	newReq, err := http.NewRequest(req.Method, testURL, req.Body)
+	newReq, err := http.NewRequestWithContext(req.Context(), req.Method, testURL, req.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -571,64 +574,6 @@ func TestRefreshTokenIfNeeded_LogsExpiringSoonAtDebugNotWarn(t *testing.T) {
 	client.logger = slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	require.NoError(t, client.refreshTokenIfNeeded())
 	assert.Contains(t, debugBuf.String(), "token expiring soon")
-}
-
-func TestGetReceipts_ArrayFallbackLogsAtDebugNotWarn(t *testing.T) {
-	cleanup := SetupTestConfig(t)
-	defer cleanup()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/graphql" {
-			response := GraphQLResponse{
-				Data: json.RawMessage(`{
-					"receiptsWithCounts": [
-						{
-							"inWarehouse": 1,
-							"receipts": [
-								{
-									"warehouseName": "Test Warehouse",
-									"receiptType": "In-Warehouse",
-									"transactionBarcode": "987654321",
-									"total": 42.50
-								}
-							]
-						}
-					]
-				}`),
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(response)
-		}
-	}))
-	defer server.Close()
-
-	var warnBuf bytes.Buffer
-	warnLogger := slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
-
-	client := NewClient(Config{
-		Email:           "test@example.com",
-		WarehouseNumber: "847",
-		Logger:          warnLogger,
-	})
-	client.httpClient = &http.Client{
-		Transport: &testTransport{baseURL: server.URL},
-	}
-	client.token = &TokenResponse{
-		IDToken: generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
-	}
-	client.tokenExpiry = time.Now().Add(1 * time.Hour)
-
-	receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
-	require.NoError(t, err)
-	require.Len(t, receipts.Receipts, 1)
-	assert.Empty(t, warnBuf.String(), "successful array-format fallback must not emit WARN logs")
-
-	var debugBuf bytes.Buffer
-	client.logger = slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	_, err = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
-	require.NoError(t, err)
-	assert.Contains(t, debugBuf.String(), "attempting ARRAY format fallback")
-	assert.Contains(t, debugBuf.String(), "ARRAY FALLBACK SUCCEEDED")
 }
 
 func generateTestJWTWithClaims(t *testing.T, claims map[string]interface{}) string {
@@ -970,4 +915,280 @@ func TestRefreshToken_NoRefreshTokenReturnsError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no refresh token available")
 	assert.False(t, called, "should not make HTTP request when refresh token is missing")
+}
+
+func newTestClientWithRoundTrip(rt roundTripFunc) *Client {
+	return &Client{
+		httpClient: &http.Client{Transport: rt},
+		config: Config{
+			Email:              "test@example.com",
+			WarehouseNumber:    "847",
+			TokenRefreshBuffer: 5 * time.Minute,
+		},
+		token: &TokenResponse{
+			IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+			RefreshToken: "test-refresh-token",
+		},
+		tokenExpiry: time.Now().Add(1 * time.Hour),
+	}
+}
+
+func TestGetReceipts_ObjectResponse(t *testing.T) {
+	var requestCount atomic.Int32
+	client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+		requestCount.Add(1)
+		assert.Equal(t, http.MethodPost, req.Method)
+		assert.Equal(t, GraphQLEndpoint, req.URL.String())
+		assert.Equal(t, HeaderContentTypeJSON, req.Header.Get(HeaderContentType))
+		assert.Contains(t, req.Header.Get(HeaderAuthorization), "Bearer ")
+
+		var gqlReq GraphQLRequest
+		require.NoError(t, json.NewDecoder(req.Body).Decode(&gqlReq))
+		assert.Contains(t, gqlReq.Query, "receiptsWithCounts")
+		assert.Equal(t, "1/01/2025", gqlReq.Variables["startDate"])
+		assert.Equal(t, "1/31/2025", gqlReq.Variables["endDate"])
+		assert.Equal(t, "all", gqlReq.Variables["documentType"])
+		assert.Equal(t, "all", gqlReq.Variables["documentSubType"])
+
+		body := `{
+			"data": {
+				"receiptsWithCounts": {
+					"inWarehouse": 5,
+					"gasStation": 3,
+					"carWash": 1,
+					"gasAndCarWash": 4,
+					"receipts": [
+						{
+							"warehouseName": "MERIDIAN",
+							"receiptType": "In-Warehouse",
+							"documentType": "WarehouseReceipt",
+							"transactionDateTime": "2025-01-15T12:30:00",
+							"transactionBarcode": "123456789",
+							"total": 123.45,
+							"totalItemCount": 7
+						}
+					]
+				}
+			}
+		}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+
+	receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+	require.NotNil(t, receipts)
+	assert.Equal(t, int32(1), requestCount.Load(), "GetReceipts must send exactly one request")
+	assert.Equal(t, 5, receipts.InWarehouse)
+	assert.Equal(t, 3, receipts.GasStation)
+	assert.Equal(t, 1, receipts.CarWash)
+	assert.Equal(t, 4, receipts.GasAndCarWash)
+	require.Len(t, receipts.Receipts, 1)
+	assert.Equal(t, "MERIDIAN", receipts.Receipts[0].WarehouseName)
+	assert.Equal(t, "123456789", receipts.Receipts[0].TransactionBarcode)
+	assert.Equal(t, 123.45, receipts.Receipts[0].Total)
+}
+
+func TestGetReceipts_HTTP500SendsSingleRequest(t *testing.T) {
+	var requestCount atomic.Int32
+	client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+		requestCount.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("internal server error")),
+		}, nil
+	})
+
+	receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.Error(t, err)
+	assert.Nil(t, receipts)
+	assert.Contains(t, err.Error(), "500")
+	assert.Equal(t, int32(1), requestCount.Load(), "HTTP 500 must not trigger a second GraphQL request")
+}
+
+func TestGetReceipts_ContextCancellationPreservesErrorChain(t *testing.T) {
+	t.Run("context.Canceled directly", func(t *testing.T) {
+		var requestCount atomic.Int32
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return nil, req.Context().Err()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		receipts, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), requestCount.Load(), "canceled context must not retry the request")
+	})
+
+	t.Run("context.DeadlineExceeded directly", func(t *testing.T) {
+		var requestCount atomic.Int32
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return nil, req.Context().Err()
+		})
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-1*time.Second))
+		defer cancel()
+
+		receipts, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), requestCount.Load(), "timed-out context must not retry the request")
+	})
+
+	t.Run("context.Canceled propagates through GetAllTransactionItems", func(t *testing.T) {
+		var requestCount atomic.Int32
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return nil, req.Context().Err()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		txs, err := client.GetAllTransactionItems(ctx, "2025-01-01", "2025-01-31")
+		require.Error(t, err)
+		assert.Nil(t, txs)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), requestCount.Load())
+	})
+}
+
+func TestGetReceipts_ErrorPathsSendSingleRequestAndPreserveChain(t *testing.T) {
+	t.Run("malformed non-JSON body", func(t *testing.T) {
+		var requestCount atomic.Int32
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(strings.NewReader("<html>502 Bad Gateway</html>")),
+			}, nil
+		})
+
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.Equal(t, int32(1), requestCount.Load())
+		var syntaxErr *json.SyntaxError
+		assert.ErrorAs(t, err, &syntaxErr)
+	})
+
+	t.Run("unexpected array response returns UnmarshalTypeError without retry", func(t *testing.T) {
+		var requestCount atomic.Int32
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":[{"inWarehouse":1}]}}`)),
+			}, nil
+		})
+
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.Equal(t, int32(1), requestCount.Load())
+		var typeErr *json.UnmarshalTypeError
+		assert.ErrorAs(t, err, &typeErr)
+	})
+
+	t.Run("GraphQL errors array", func(t *testing.T) {
+		var requestCount atomic.Int32
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":null,"errors":[{"message":"unauthorized"}]}`)),
+			}, nil
+		})
+
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.Contains(t, err.Error(), "unauthorized")
+		assert.Equal(t, int32(1), requestCount.Load())
+	})
+
+	t.Run("transport error preserves url.Error and underlying sentinel", func(t *testing.T) {
+		var requestCount atomic.Int32
+		sentinelErr := errors.New("connection reset by peer")
+		client := newTestClientWithRoundTrip(func(req *http.Request) (*http.Response, error) {
+			requestCount.Add(1)
+			return nil, sentinelErr
+		})
+
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.Equal(t, int32(1), requestCount.Load())
+		assert.ErrorIs(t, err, sentinelErr)
+		var urlErr *url.Error
+		assert.ErrorAs(t, err, &urlErr)
+	})
+
+	t.Run("failed token refresh attempts refresh once and does not call GraphQL", func(t *testing.T) {
+		var refreshCount, graphqlCount atomic.Int32
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						refreshCount.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+						}, nil
+					}
+					graphqlCount.Add(1)
+					return nil, errors.New("unexpected GraphQL call")
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "expired-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.Contains(t, err.Error(), "token refresh failed")
+		assert.Equal(t, int32(1), refreshCount.Load(), "token refresh must be attempted only once")
+		assert.Equal(t, int32(0), graphqlCount.Load())
+	})
+
+	t.Run("missing token makes zero HTTP requests", func(t *testing.T) {
+		var httpCount atomic.Int32
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					httpCount.Add(1)
+					return nil, errors.New("unexpected HTTP call")
+				}),
+			},
+		}
+
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.Nil(t, receipts)
+		assert.Contains(t, err.Error(), "no valid tokens available")
+		assert.Equal(t, int32(0), httpCount.Load())
+	})
 }
