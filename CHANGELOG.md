@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- **Deterministic `NetDiscounts` candidate matching**: Replaced Go map iteration over `byDesc` in the substring and word-overlap fallback steps of `NetDiscounts` (`pkg/costco/receipts.go`) with a receipt-ordered slice scan (`nettedDescs`), and preserved the first receipt-order occurrence in `byNumber`/`byDesc` for duplicate items, so ambiguous discounts and word-overlap ties deterministically apply to the first matching item in receipt order.
+
+[0.4.1]: https://github.com/eshaffer321/costco-go/compare/v0.4.0...v0.4.1
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
