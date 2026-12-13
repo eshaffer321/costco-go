@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.17] - 2026-12-13
+
+### Fixed
+- **`GetReceipts` single-request execution and error-chain preservation**: Removed the speculative `receiptsWithCounts` array-format fallback in `pkg/costco/client.go`, which previously re-sent the GraphQL request on any error (HTTP 500/401, network errors, canceled contexts, malformed JSON, GraphQL errors, or failed token refresh) and discarded the error chain via `%v`. `GetReceipts` now executes a single GraphQL request and returns the wrapped error directly so `errors.Is` and `errors.As` work consistently (e.g., `context.Canceled`). Enabled `errorlint` in `.golangci.yml` to prevent `%v` error-wrapping regressions.
+
+[0.3.17]: https://github.com/eshaffer321/costco-go/compare/v0.3.16...v0.3.17
+
 ## [0.3.16] - 2026-12-09
 
 ### Fixed

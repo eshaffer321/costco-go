@@ -441,43 +441,20 @@ func (c *Client) GetReceipts(ctx context.Context, startDate, endDate, documentTy
 
 	c.getLogger().Debug("executing graphql query", slog.String("operation", "receiptsWithCounts"))
 
-	// Try object format first (this is what Costco's API currently returns)
-	var resultObject struct {
+	var result struct {
 		ReceiptsWithCounts ReceiptsWithCountsResponse `json:"receiptsWithCounts"`
 	}
 
-	if err := c.executeGraphQL(ctx, ReceiptsQuery, variables, &resultObject); err != nil {
-		// TODO: If this fallback is never hit over time, we can remove the array format code entirely.
-		// The array format may have been from API changes or incorrect assumptions during initial development.
-		// Monitor debug logs for the "ARRAY FALLBACK" message - if it never appears, delete this fallback code.
-		c.getLogger().Debug("OBJECT FORMAT FAILED - attempting ARRAY format fallback",
-			slog.String("object_error", err.Error()),
-			slog.String("document_type", documentType))
-
-		var resultArray struct {
-			ReceiptsWithCounts []ReceiptsWithCountsResponse `json:"receiptsWithCounts"`
-		}
-		if err2 := c.executeGraphQL(ctx, ReceiptsQuery, variables, &resultArray); err2 != nil {
-			return nil, fmt.Errorf("failed to decode as object: %v, and as array: %v", err, err2)
-		}
-
-		if len(resultArray.ReceiptsWithCounts) == 0 {
-			return nil, fmt.Errorf("no receipt data returned")
-		}
-
-		receiptCount := len(resultArray.ReceiptsWithCounts[0].Receipts)
-		c.getLogger().Debug("ARRAY FALLBACK SUCCEEDED! Array format worked! (DO NOT DELETE THIS CODE)",
-			slog.Int("receipt_count", receiptCount),
-			slog.String("document_type", documentType))
-		return &resultArray.ReceiptsWithCounts[0], nil
+	if err := c.executeGraphQL(ctx, ReceiptsQuery, variables, &result); err != nil {
+		return nil, err
 	}
 
-	receiptCount := len(resultObject.ReceiptsWithCounts.Receipts)
+	receiptCount := len(result.ReceiptsWithCounts.Receipts)
 	c.getLogger().Info("fetched receipts",
 		slog.Int("receipt_count", receiptCount),
 		slog.String("document_type", documentType))
 
-	return &resultObject.ReceiptsWithCounts, nil
+	return &result.ReceiptsWithCounts, nil
 }
 
 func generateUUID() string {

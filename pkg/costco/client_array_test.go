@@ -80,63 +80,6 @@ func TestGetOnlineOrdersArrayResponse(t *testing.T) {
 	assert.Equal(t, "ORD-002", orders.BCOrders[1].OrderNumber)
 }
 
-// TestGetReceiptsArrayResponse tests array response handling for receipts
-func TestGetReceiptsArrayResponse(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/graphql" {
-			// First call returns array (new format)
-			response := GraphQLResponse{
-				Data: json.RawMessage(`{
-					"receiptsWithCounts": [
-						{
-							"inWarehouse": 5,
-							"gasStation": 3,
-							"carWash": 1,
-							"receipts": [
-								{
-									"warehouseName": "Test Warehouse",
-									"receiptType": "In-Warehouse",
-									"transactionBarcode": "123456789",
-									"total": 123.45
-								}
-							]
-						}
-					]
-				}`),
-			}
-
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(response)
-		}
-	}))
-	defer server.Close()
-
-	client := &Client{
-		httpClient: &http.Client{
-			Transport: &testTransport{
-				baseURL: server.URL,
-			},
-		},
-		config: Config{
-			Email:           "test@example.com",
-			WarehouseNumber: "847",
-		},
-		token: &TokenResponse{
-			IDToken: generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
-		},
-		tokenExpiry: time.Now().Add(1 * time.Hour),
-	}
-
-	receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
-	require.NoError(t, err)
-	assert.NotNil(t, receipts)
-	assert.Equal(t, 5, receipts.InWarehouse)
-	assert.Equal(t, 3, receipts.GasStation)
-	assert.Equal(t, 1, receipts.CarWash)
-	assert.Len(t, receipts.Receipts, 1)
-	assert.Equal(t, "123456789", receipts.Receipts[0].TransactionBarcode)
-}
-
 // TestScopeConfiguration tests that the scope is correctly configured
 func TestScopeConfiguration(t *testing.T) {
 	// Verify the scope includes the required resource identifier for Azure AD B2C
