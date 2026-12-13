@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -100,10 +101,18 @@ func main() {
 	}
 }
 
+func formatCommandError(action string, err error) string {
+	msg := fmt.Sprintf("Error %s: %v", action, err)
+	if errors.Is(err, costco.ErrAuth) {
+		return msg + "\nRun 'costco-cli -cmd import-token' to re-import tokens from your browser."
+	}
+	return msg
+}
+
 func getOrders(ctx context.Context, client *costco.Client, startDate, endDate string, pageNumber, pageSize int, outputJSON bool) {
 	orders, err := client.GetOnlineOrders(ctx, startDate, endDate, pageNumber, pageSize)
 	if err != nil {
-		log.Fatalf("Error getting orders: %v", err)
+		log.Fatal(formatCommandError("getting orders", err))
 	}
 
 	if outputJSON {
@@ -149,7 +158,7 @@ func getReceipts(ctx context.Context, client *costco.Client, startDate, endDate 
 
 	receipts, err := client.GetReceipts(ctx, startDateFormatted, endDateFormatted, "all", "all")
 	if err != nil {
-		log.Fatalf("Error getting receipts: %v", err)
+		log.Fatal(formatCommandError("getting receipts", err))
 	}
 
 	if outputJSON {
@@ -178,7 +187,7 @@ func getReceipts(ctx context.Context, client *costco.Client, startDate, endDate 
 func getReceiptDetail(ctx context.Context, client *costco.Client, barcode string, outputJSON bool) {
 	receipt, err := client.GetReceiptDetail(ctx, barcode, "warehouse")
 	if err != nil {
-		log.Fatalf("Error getting receipt detail: %v", err)
+		log.Fatal(formatCommandError("getting receipt detail", err))
 	}
 
 	if outputJSON {

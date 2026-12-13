@@ -384,7 +384,7 @@ All API endpoints, client IDs, and configuration values are in `pkg/costco/const
 - Default: Silent mode using `io.Discard`
 - Optional: Inject custom `*slog.Logger` via `Config.Logger`
 - All logs include `client=costco` attribute for filtering
-- Use appropriate log levels: Debug, Info, Warn, Error
+- Do not log-and-return at `Error` or `Warn` in `pkg/costco`: log returned failure diagnostics (including bounded non-200 HTTP response bodies) at `Debug` so callers control error logging, and reserve `Warn` for non-fatal swallowed errors (e.g., failed token persistence, skipped receipt detail fetches)
 
 ## Common Tasks
 

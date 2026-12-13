@@ -1,6 +1,6 @@
 # Costco Go Client
 
-[![Version](https://img.shields.io/badge/version-0.3.17-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.3.17)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.4.0)
 
 A Go client library and CLI for accessing Costco order history and receipt data via their GraphQL API.
 
@@ -83,6 +83,21 @@ func main() {
 }
 ```
 
+### Handling Authentication Errors
+
+Missing tokens, rejected token refreshes (`4xx` except `429`), and GraphQL HTTP `401`/`403` responses return a `*costco.AuthError` wrapping `costco.ErrAuth`:
+
+```go
+orders, err := client.GetOnlineOrders(ctx, "2025-01-01", "2025-01-31", 1, 10)
+if errors.Is(err, costco.ErrAuth) {
+    var authErr *costco.AuthError
+    if errors.As(err, &authErr) {
+        log.Printf("re-authentication required (status=%d code=%s): %s",
+            authErr.StatusCode, authErr.Code, authErr.Description)
+    }
+}
+```
+
 ## Logging
 
 The client supports optional logger injection using Go's standard `log/slog` package. By default, if no logger is provided, all logs are silently discarded.
@@ -148,9 +163,10 @@ client := costco.NewClient(config)
 The client uses the following log levels:
 
 - `Info`: High-level operations (fetching orders, receipts, authentication success)
-- `Debug`: Detailed debugging information (API requests, token refresh, pre-expiry checks)
-- `Warn`: Actionable non-fatal issues (failed token persistence, GraphQL response errors, skipped receipt detail fetches)
-- `Error`: Error conditions (authentication failures, API errors)
+- `Debug`: Detailed diagnostics, including API requests, token refresh, pre-expiry checks, and returned request/refresh failure details (including bounded HTTP status/body diagnostics)
+- `Warn`: Actionable non-fatal issues that do not abort the call or are surfaced alongside partial results (failed token persistence, GraphQL response errors, skipped receipt detail fetches)
+
+Returned errors are logged at `Debug` rather than `Error` so callers running with `WARN`-level loggers control how errors are formatted and logged.
 
 ### Structured Logging
 

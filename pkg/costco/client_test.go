@@ -1169,7 +1169,8 @@ func TestGetReceipts_ErrorPathsSendSingleRequestAndPreserveChain(t *testing.T) {
 		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
 		require.Error(t, err)
 		assert.Nil(t, receipts)
-		assert.Contains(t, err.Error(), "token refresh failed")
+		assert.ErrorIs(t, err, ErrAuth)
+		assert.Contains(t, err.Error(), "token refresh")
 		assert.Equal(t, int32(1), refreshCount.Load(), "token refresh must be attempted only once")
 		assert.Equal(t, int32(0), graphqlCount.Load())
 	})
@@ -1191,4 +1192,484 @@ func TestGetReceipts_ErrorPathsSendSingleRequestAndPreserveChain(t *testing.T) {
 		assert.Contains(t, err.Error(), "no valid tokens available")
 		assert.Equal(t, int32(0), httpCount.Load())
 	})
+}
+
+func TestAuthErrors_MissingTokensAndRefreshToken(t *testing.T) {
+	t.Run("missing tokens across public API methods", func(t *testing.T) {
+		methods := []struct {
+			name string
+			call func(c *Client) error
+		}{
+			{
+				name: "GetOnlineOrders",
+				call: func(c *Client) error {
+					_, err := c.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+					return err
+				},
+			},
+			{
+				name: "GetReceiptDetail",
+				call: func(c *Client) error {
+					_, err := c.GetReceiptDetail(context.Background(), "123456", "warehouse")
+					return err
+				},
+			},
+			{
+				name: "GetReceipts",
+				call: func(c *Client) error {
+					_, err := c.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+					return err
+				},
+			},
+		}
+
+		for _, tc := range methods {
+			t.Run(tc.name, func(t *testing.T) {
+				var warnBuf bytes.Buffer
+				client := &Client{
+					httpClient: &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return nil, fmt.Errorf("unexpected HTTP call")
+						}),
+					},
+					logger: slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+				}
+
+				err := tc.call(client)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrAuth), "expected ErrAuth, got %v", err)
+
+				var authErr *AuthError
+				require.True(t, errors.As(err, &authErr))
+				assert.Equal(t, 0, authErr.StatusCode)
+				assert.Equal(t, "", authErr.Code)
+				assert.Equal(t, "no valid tokens available", authErr.Description)
+				assertCleanErrorMessage(t, err.Error())
+				assert.Empty(t, warnBuf.String())
+			})
+		}
+	})
+
+	t.Run("direct refreshToken with missing refresh token", func(t *testing.T) {
+		client := &Client{
+			token: &TokenResponse{IDToken: "only-id-token"},
+		}
+		err := client.refreshToken()
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrAuth))
+
+		var authErr *AuthError
+		require.True(t, errors.As(err, &authErr))
+		assert.Equal(t, 0, authErr.StatusCode)
+		assert.Equal(t, "no refresh token available", authErr.Description)
+		assertCleanErrorMessage(t, err.Error())
+	})
+}
+
+func TestRefreshToken_StatusClassificationAndLogging(t *testing.T) {
+	const b2cInvalidGrant = `{"error":"invalid_grant","error_description":"AADB2C90090: The specified token is not valid.\r\nCorrelation ID: 12345678-1234-1234-1234-1234567890ab\r\nTimestamp: 2026-12-13 06:00:00Z\r\n"}`
+
+	tests := []struct {
+		name            string
+		statusCode      int
+		body            string
+		wantAuthErr     bool
+		wantCode        string
+		wantDescription string
+	}{
+		{
+			name:            "400 Azure B2C invalid_grant is ErrAuth with parsed fields",
+			statusCode:      http.StatusBadRequest,
+			body:            b2cInvalidGrant,
+			wantAuthErr:     true,
+			wantCode:        "invalid_grant",
+			wantDescription: "AADB2C90090: The specified token is not valid.",
+		},
+		{
+			name:            "401 non-JSON plain text is ErrAuth",
+			statusCode:      http.StatusUnauthorized,
+			body:            "Unauthorized client\nmore detail",
+			wantAuthErr:     true,
+			wantCode:        "",
+			wantDescription: "Unauthorized client",
+		},
+		{
+			name:            "403 HTML block page is ErrAuth without HTML",
+			statusCode:      http.StatusForbidden,
+			body:            "<html><body><h1>Access Denied</h1></body></html>",
+			wantAuthErr:     true,
+			wantCode:        "",
+			wantDescription: "Forbidden",
+		},
+		{
+			name:            "404 retired B2C policy is ErrAuth",
+			statusCode:      http.StatusNotFound,
+			body:            `{"message":"Policy not found"}`,
+			wantAuthErr:     true,
+			wantCode:        "",
+			wantDescription: "Not Found",
+		},
+		{
+			name:        "429 rate limit is transient non-ErrAuth",
+			statusCode:  http.StatusTooManyRequests,
+			body:        `{"error":"temporarily_unavailable","error_description":"Rate limit exceeded.\r\nCorrelation ID: abc"}`,
+			wantAuthErr: false,
+		},
+		{
+			name:        "500 server error is transient non-ErrAuth",
+			statusCode:  http.StatusInternalServerError,
+			body:        `{"error":"server_error","error_description":"Internal failure.\r\nCorrelation ID: abc"}`,
+			wantAuthErr: false,
+		},
+		{
+			name:        "503 HTML outage is transient non-ErrAuth",
+			statusCode:  http.StatusServiceUnavailable,
+			body:        "<html><body>Service Unavailable</body></html>",
+			wantAuthErr: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var warnBuf bytes.Buffer
+			warnLogger := slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+			newClient := func(logger *slog.Logger) (*Client, *int) {
+				calls := 0
+				c := &Client{
+					httpClient: &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							calls++
+							return &http.Response{
+								StatusCode: tc.statusCode,
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(tc.body)),
+							}, nil
+						}),
+					},
+					logger: logger,
+					token: &TokenResponse{
+						IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+						RefreshToken: "expired-refresh-token",
+					},
+					tokenExpiry: time.Now().Add(-1 * time.Hour),
+				}
+				return c, &calls
+			}
+
+			client, calls := newClient(warnLogger)
+			_, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+			require.Error(t, err)
+			assert.Equal(t, 1, *calls)
+			assert.Equal(t, tc.wantAuthErr, errors.Is(err, ErrAuth), "err=%v", err)
+			assertCleanErrorMessage(t, err.Error())
+			assert.Empty(t, warnBuf.String(), "failed refresh must not emit WARN/ERROR logs")
+
+			if tc.wantAuthErr {
+				var authErr *AuthError
+				require.True(t, errors.As(err, &authErr))
+				assert.Equal(t, tc.statusCode, authErr.StatusCode)
+				assert.Equal(t, tc.wantCode, authErr.Code)
+				assert.Equal(t, tc.wantDescription, authErr.Description)
+			}
+
+			// Verify full raw status/body diagnostics remain available at Debug level.
+			var debugBuf bytes.Buffer
+			debugClient, _ := newClient(slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			_, err = debugClient.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+			require.Error(t, err)
+			debugOutput := debugBuf.String()
+			assert.Contains(t, debugOutput, `"msg":"token refresh failed"`)
+			assert.Contains(t, debugOutput, fmt.Sprintf(`"status_code":%d`, tc.statusCode))
+			assert.Contains(t, debugOutput, `"body":`)
+		})
+	}
+}
+
+func TestRefreshToken_NetworkAndDecodeErrorsAreNotAuthAndLogAtDebug(t *testing.T) {
+	t.Run("network error", func(t *testing.T) {
+		var warnBuf, debugBuf bytes.Buffer
+		newClient := func(logger *slog.Logger) *Client {
+			return &Client{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						return nil, errors.New("connection reset by peer")
+					}),
+				},
+				logger: logger,
+				token: &TokenResponse{
+					IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+					RefreshToken: "refresh-token",
+				},
+				tokenExpiry: time.Now().Add(-1 * time.Hour),
+			}
+		}
+
+		_, err := newClient(slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))).
+			GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrAuth))
+		assert.Empty(t, warnBuf.String())
+
+		_, err = newClient(slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))).
+			GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.Contains(t, debugBuf.String(), `"msg":"refresh request failed"`)
+	})
+
+	t.Run("invalid JSON decode error", func(t *testing.T) {
+		var warnBuf, debugBuf bytes.Buffer
+		newClient := func(logger *slog.Logger) *Client {
+			return &Client{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader("not-valid-json")),
+						}, nil
+					}),
+				},
+				logger: logger,
+				token: &TokenResponse{
+					IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+					RefreshToken: "refresh-token",
+				},
+				tokenExpiry: time.Now().Add(-1 * time.Hour),
+			}
+		}
+
+		_, err := newClient(slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))).
+			GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrAuth))
+		assert.Empty(t, warnBuf.String())
+
+		_, err = newClient(slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))).
+			GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.Contains(t, debugBuf.String(), `"msg":"failed to decode refresh response"`)
+	})
+}
+
+func TestExecuteGraphQL_AuthAndErrorClassificationAndLogging(t *testing.T) {
+	const akamaiHTML = "<html>\n<head><title>Access Denied</title></head>\n<body><h1>Access Denied</h1>\nReference #18.abc</body>\n</html>"
+
+	tests := []struct {
+		name            string
+		statusCode      int
+		body            string
+		wantAuthErr     bool
+		wantDescription string
+	}{
+		{
+			name:            "401 empty body returns ErrAuth",
+			statusCode:      http.StatusUnauthorized,
+			body:            "",
+			wantAuthErr:     true,
+			wantDescription: "Unauthorized",
+		},
+		{
+			name:            "403 Akamai HTML page returns clean ErrAuth",
+			statusCode:      http.StatusForbidden,
+			body:            akamaiHTML,
+			wantAuthErr:     true,
+			wantDescription: "Forbidden",
+		},
+		{
+			name:            "403 non-OAuth JSON returns clean ErrAuth",
+			statusCode:      http.StatusForbidden,
+			body:            `{"message":"Forbidden"}`,
+			wantAuthErr:     true,
+			wantDescription: "Forbidden",
+		},
+		{
+			name:        "500 server error is not ErrAuth",
+			statusCode:  http.StatusInternalServerError,
+			body:        `{"error":"boom"}`,
+			wantAuthErr: false,
+		},
+		{
+			name:        "502 HTML bad gateway is not ErrAuth",
+			statusCode:  http.StatusBadGateway,
+			body:        "<html><body>502 Bad Gateway</body></html>",
+			wantAuthErr: false,
+		},
+		{
+			name:        "429 throttled is not ErrAuth",
+			statusCode:  http.StatusTooManyRequests,
+			body:        "Too Many Requests",
+			wantAuthErr: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var warnBuf bytes.Buffer
+			newClient := func(logger *slog.Logger) *Client {
+				return &Client{
+					httpClient: &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: tc.statusCode,
+								Header:     http.Header{"Content-Type": []string{"text/html"}},
+								Body:       io.NopCloser(strings.NewReader(tc.body)),
+							}, nil
+						}),
+					},
+					logger: logger,
+					token: &TokenResponse{
+						IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+						RefreshToken: "valid-refresh-token",
+					},
+					tokenExpiry: time.Now().Add(1 * time.Hour),
+				}
+			}
+
+			client := newClient(slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			_, err := client.GetReceiptDetail(context.Background(), "21134300501862509051323", "warehouse")
+			require.Error(t, err)
+			assert.Equal(t, tc.wantAuthErr, errors.Is(err, ErrAuth), "err=%v", err)
+			assertCleanErrorMessage(t, err.Error())
+			assert.Empty(t, warnBuf.String(), "failed GraphQL request must not emit WARN/ERROR logs")
+
+			if tc.wantAuthErr {
+				var authErr *AuthError
+				require.True(t, errors.As(err, &authErr))
+				assert.Equal(t, tc.statusCode, authErr.StatusCode)
+				assert.Equal(t, tc.wantDescription, authErr.Description)
+			}
+
+			var debugBuf bytes.Buffer
+			debugClient := newClient(slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			_, err = debugClient.GetReceiptDetail(context.Background(), "21134300501862509051323", "warehouse")
+			require.Error(t, err)
+			debugOutput := debugBuf.String()
+			assert.Contains(t, debugOutput, `"msg":"graphql request failed"`)
+			assert.Contains(t, debugOutput, fmt.Sprintf(`"status_code":%d`, tc.statusCode))
+			assert.Contains(t, debugOutput, `"body":`)
+		})
+	}
+
+	t.Run("GraphQL network error is not ErrAuth and logs at Debug only", func(t *testing.T) {
+		var warnBuf, debugBuf bytes.Buffer
+		newClient := func(logger *slog.Logger) *Client {
+			return &Client{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						return nil, errors.New("dial tcp: i/o timeout")
+					}),
+				},
+				logger: logger,
+				token: &TokenResponse{
+					IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+					RefreshToken: "valid-refresh-token",
+				},
+				tokenExpiry: time.Now().Add(1 * time.Hour),
+			}
+		}
+
+		_, err := newClient(slog.New(slog.NewJSONHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))).
+			GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrAuth))
+		assert.Empty(t, warnBuf.String())
+
+		_, err = newClient(slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))).
+			GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.Contains(t, debugBuf.String(), `"msg":"graphql request failed"`)
+	})
+
+	t.Run("GraphQL payload error is not ErrAuth", func(t *testing.T) {
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"errors":[{"message":"something went wrong"}]}`)),
+					}, nil
+				}),
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+				RefreshToken: "valid-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(1 * time.Hour),
+		}
+
+		_, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrAuth))
+	})
+}
+
+func TestGetReceipts_PreservesErrAuthWithoutRetrying(t *testing.T) {
+	tests := []struct {
+		name       string
+		expired    bool
+		statusCode int
+		body       string
+		wantCode   string
+	}{
+		{
+			name:       "expired refresh token 400 invalid_grant",
+			expired:    true,
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":"invalid_grant","error_description":"AADB2C90090: Token expired.\r\nCorrelation ID: abc"}`,
+			wantCode:   "invalid_grant",
+		},
+		{
+			name:       "GraphQL 401 unauthorized",
+			expired:    false,
+			statusCode: http.StatusUnauthorized,
+			body:       "Unauthorized",
+		},
+		{
+			name:       "GraphQL 403 forbidden HTML",
+			expired:    false,
+			statusCode: http.StatusForbidden,
+			body:       "<html><body>Access Denied</body></html>",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			expiry := time.Now().Add(1 * time.Hour)
+			if tc.expired {
+				expiry = time.Now().Add(-1 * time.Hour)
+			}
+
+			client := &Client{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						calls++
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+						}, nil
+					}),
+				},
+				token: &TokenResponse{
+					IDToken:      generateTestJWT(expiry.Unix()),
+					RefreshToken: "refresh-token",
+				},
+				tokenExpiry: expiry,
+			}
+
+			_, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+			require.Error(t, err)
+			assert.Equal(t, 1, calls, "GetReceipts must not send a second request on ErrAuth")
+			assert.True(t, errors.Is(err, ErrAuth), "GetReceipts must preserve ErrAuth, got %v", err)
+
+			var authErr *AuthError
+			require.True(t, errors.As(err, &authErr))
+			assert.Equal(t, tc.statusCode, authErr.StatusCode)
+			assert.Equal(t, tc.wantCode, authErr.Code)
+			assertCleanErrorMessage(t, err.Error())
+		})
+	}
 }

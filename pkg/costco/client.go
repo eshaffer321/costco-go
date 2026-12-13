@@ -130,7 +130,7 @@ func (c *Client) refreshTokenIfNeeded() error {
 		return c.refreshToken()
 	}
 
-	return fmt.Errorf("no valid tokens available. Run 'costco-cli -cmd import-token' to import tokens from your browser")
+	return &AuthError{Description: "no valid tokens available"}
 }
 
 const maxB2CPolicyLength = 140
@@ -182,7 +182,7 @@ func (c *Client) refreshToken() error {
 	c.mu.RUnlock()
 
 	if refreshToken == "" {
-		return fmt.Errorf("no refresh token available. Run 'costco-cli -cmd import-token' to import tokens from your browser")
+		return &AuthError{Description: "no refresh token available"}
 	}
 
 	endpoint := tokenEndpointForIDToken(idToken)
@@ -201,7 +201,7 @@ func (c *Client) refreshToken() error {
 
 	req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(data.Encode()))
 	if err != nil {
-		c.getLogger().Error("failed to create refresh request", slog.String("error", err.Error()))
+		c.getLogger().Debug("failed to create refresh request", slog.String("error", err.Error()))
 		return fmt.Errorf("creating refresh request: %w", err)
 	}
 
@@ -217,7 +217,7 @@ func (c *Client) refreshToken() error {
 	c.getLogger().Debug("sending refresh request", slog.String("endpoint", endpoint), slog.String("method", "POST"))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.getLogger().Error("refresh request failed", slog.String("error", err.Error()))
+		c.getLogger().Debug("refresh request failed", slog.String("error", err.Error()))
 		return fmt.Errorf("executing refresh request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -225,14 +225,17 @@ func (c *Client) refreshToken() error {
 	c.getLogger().Debug("refresh response received", slog.Int("status_code", resp.StatusCode))
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		c.getLogger().Error("token refresh failed", slog.Int("status_code", resp.StatusCode), slog.String("body", string(body)))
-		return fmt.Errorf("token refresh failed with status %d: %s. Run 'costco-cli -cmd import-token' to re-import tokens", resp.StatusCode, string(body))
+		respBody := readErrorBody(resp.Body)
+		c.getLogger().Debug("token refresh failed", slog.Int("status_code", resp.StatusCode), slog.String("body", respBody))
+		if isRefreshAuthStatus(resp.StatusCode) {
+			return fmt.Errorf("token refresh: %w", newHTTPAuthError(resp.StatusCode, respBody))
+		}
+		return formatHTTPError("token refresh failed", resp.StatusCode, respBody)
 	}
 
 	var tokenResp TokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		c.getLogger().Error("failed to decode refresh response", slog.String("error", err.Error()))
+		c.getLogger().Debug("failed to decode refresh response", slog.String("error", err.Error()))
 		return fmt.Errorf("decoding refresh response: %w", err)
 	}
 
@@ -262,7 +265,7 @@ func (c *Client) refreshToken() error {
 
 func (c *Client) executeGraphQL(ctx context.Context, query string, variables map[string]interface{}, result interface{}) error {
 	if err := c.refreshTokenIfNeeded(); err != nil {
-		return fmt.Errorf("token refresh failed: %w", err)
+		return err
 	}
 
 	reqBody := GraphQLRequest{
@@ -272,13 +275,13 @@ func (c *Client) executeGraphQL(ctx context.Context, query string, variables map
 
 	body, err := json.Marshal(reqBody)
 	if err != nil {
-		c.getLogger().Error("failed to marshal graphql request", slog.String("error", err.Error()))
+		c.getLogger().Debug("failed to marshal graphql request", slog.String("error", err.Error()))
 		return fmt.Errorf("marshaling request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", GraphQLEndpoint, bytes.NewReader(body))
 	if err != nil {
-		c.getLogger().Error("failed to create graphql request", slog.String("error", err.Error()))
+		c.getLogger().Debug("failed to create graphql request", slog.String("error", err.Error()))
 		return fmt.Errorf("creating request: %w", err)
 	}
 
@@ -311,7 +314,7 @@ func (c *Client) executeGraphQL(ctx context.Context, query string, variables map
 	c.getLogger().Debug("sending graphql request", slog.String("endpoint", GraphQLEndpoint), slog.String("method", "POST"))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.getLogger().Error("graphql request failed", slog.String("error", err.Error()))
+		c.getLogger().Debug("graphql request failed", slog.String("error", err.Error()))
 		return fmt.Errorf("executing request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -319,9 +322,12 @@ func (c *Client) executeGraphQL(ctx context.Context, query string, variables map
 	c.getLogger().Debug("graphql response received", slog.Int("status_code", resp.StatusCode))
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		c.getLogger().Error("graphql request failed", slog.Int("status_code", resp.StatusCode))
-		return fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
+		respBody := readErrorBody(resp.Body)
+		c.getLogger().Debug("graphql request failed", slog.Int("status_code", resp.StatusCode), slog.String("body", respBody))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("graphql request: %w", newHTTPAuthError(resp.StatusCode, respBody))
+		}
+		return formatHTTPError("request failed", resp.StatusCode, respBody)
 	}
 
 	var graphQLResp GraphQLResponse
