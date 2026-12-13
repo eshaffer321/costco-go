@@ -201,7 +201,9 @@ func TestParseDateRange(t *testing.T) {
 	tests := []struct {
 		name               string
 		startRaw           string
+		startSet           bool
 		endRaw             string
+		endSet             bool
 		wantStart          string
 		wantEnd            string
 		wantReceiptStart   string
@@ -212,46 +214,64 @@ func TestParseDateRange(t *testing.T) {
 		{
 			name:             "explicit valid dates",
 			startRaw:         "2025-01-05",
+			startSet:         true,
 			endRaw:           "2025-12-31",
+			endSet:           true,
 			wantStart:        "2025-01-05",
 			wantEnd:          "2025-12-31",
 			wantReceiptStart: "1/05/2025",
 			wantReceiptEnd:   "12/31/2025",
 		},
 		{
-			name:             "empty flags default to 3 months ago and today",
-			startRaw:         "",
-			endRaw:           "",
+			name:             "omitted flags default to 3 months ago and today",
 			wantStart:        "2025-01-15",
 			wantEnd:          "2025-04-15",
 			wantReceiptStart: "1/15/2025",
 			wantReceiptEnd:   "4/15/2025",
 		},
 		{
+			name:               "explicitly empty -start is rejected",
+			startRaw:           "",
+			startSet:           true,
+			wantErrFlag:        "-start",
+			wantErrNotContains: "-end",
+		},
+		{
+			name:               "explicitly empty -end is rejected",
+			endRaw:             "",
+			endSet:             true,
+			wantErrFlag:        "-end",
+			wantErrNotContains: "-start",
+		},
+		{
 			name:               "invalid -start single digit month and day",
 			startRaw:           "2025-1-5",
+			startSet:           true,
 			endRaw:             "2025-01-31",
+			endSet:             true,
 			wantErrFlag:        "-start",
 			wantErrNotContains: "-end",
 		},
 		{
 			name:               "invalid -end single digit month and day",
 			startRaw:           "2025-01-05",
+			startSet:           true,
 			endRaw:             "2025-1-5",
+			endSet:             true,
 			wantErrFlag:        "-end",
 			wantErrNotContains: "-start",
 		},
 		{
 			name:               "invalid -start calendar date",
 			startRaw:           "2025-02-30",
-			endRaw:             "",
+			startSet:           true,
 			wantErrFlag:        "-start",
 			wantErrNotContains: "-end",
 		},
 		{
 			name:               "invalid -end format with slashes",
-			startRaw:           "",
 			endRaw:             "01/31/2025",
+			endSet:             true,
 			wantErrFlag:        "-end",
 			wantErrNotContains: "-start",
 		},
@@ -259,7 +279,7 @@ func TestParseDateRange(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			startTime, endTime, err := parseDateRange(tc.startRaw, tc.endRaw, now)
+			startTime, endTime, err := parseDateRange(tc.startRaw, tc.startSet, tc.endRaw, tc.endSet, now)
 			if tc.wantErrFlag != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErrFlag)
@@ -301,6 +321,16 @@ func TestCLI_InvalidDateFlagsExitNonZero(t *testing.T) {
 		{
 			name:     "receipts invalid -end",
 			args:     []string{"-cmd", "receipts", "-end", "2025-1-5"},
+			wantFlag: "-end",
+		},
+		{
+			name:     "receipts explicitly empty -start",
+			args:     []string{"-cmd", "receipts", "-start="},
+			wantFlag: "-start",
+		},
+		{
+			name:     "receipts explicitly empty -end",
+			args:     []string{"-cmd", "receipts", "-end="},
 			wantFlag: "-end",
 		},
 		{

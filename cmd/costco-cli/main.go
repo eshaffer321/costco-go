@@ -37,7 +37,17 @@ func main() {
 
 	flag.Parse()
 
-	startTime, endTime, dateErr := parseDateRange(*startDate, *endDate, time.Now())
+	var startSet, endSet bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "start":
+			startSet = true
+		case "end":
+			endSet = true
+		}
+	})
+
+	startTime, endTime, dateErr := parseDateRange(*startDate, startSet, *endDate, endSet, time.Now())
 	if dateErr != nil {
 		log.Fatal(dateErr)
 	}
@@ -108,20 +118,20 @@ func main() {
 	}
 }
 
-func parseDateRange(startRaw, endRaw string, now time.Time) (time.Time, time.Time, error) {
-	startTime, err := parseDateFlag("-start", startRaw, now.AddDate(0, -3, 0))
+func parseDateRange(startRaw string, startSet bool, endRaw string, endSet bool, now time.Time) (time.Time, time.Time, error) {
+	startTime, err := parseDateFlag("-start", startRaw, startSet, now.AddDate(0, -3, 0))
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
-	endTime, err := parseDateFlag("-end", endRaw, now)
+	endTime, err := parseDateFlag("-end", endRaw, endSet, now)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
 	return startTime, endTime, nil
 }
 
-func parseDateFlag(flagName, value string, fallback time.Time) (time.Time, error) {
-	if value == "" {
+func parseDateFlag(flagName, value string, set bool, fallback time.Time) (time.Time, error) {
+	if !set {
 		return time.Date(fallback.Year(), fallback.Month(), fallback.Day(), 0, 0, 0, 0, time.UTC), nil
 	}
 	parsed, err := time.Parse(dateLayout, value)
