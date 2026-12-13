@@ -210,6 +210,27 @@ func TestNewHTTPAuthError_ParsingAndSanitization(t *testing.T) {
 			wantCode:        "invalid_request",
 			wantDescription: "",
 		},
+		{
+			name:            "OAuth error_description containing raw JSON array is stripped while preserving code",
+			statusCode:      http.StatusBadRequest,
+			body:            `{"error":"invalid_grant","error_description":"[\"expired\",\"retry\"]"}`,
+			wantCode:        "invalid_grant",
+			wantDescription: "",
+		},
+		{
+			name:            "OAuth error_description containing multi-line JSON array is stripped",
+			statusCode:      http.StatusBadRequest,
+			body:            `{"error":"invalid_grant","error_description":"[\n\"expired\",\n\"retry\"\n]"}`,
+			wantCode:        "invalid_grant",
+			wantDescription: "",
+		},
+		{
+			name:            "ordinary bracketed description is preserved",
+			statusCode:      http.StatusBadRequest,
+			body:            `{"error":"invalid_grant","error_description":"[B2C] token expired"}`,
+			wantCode:        "invalid_grant",
+			wantDescription: "[B2C] token expired",
+		},
 	}
 
 	for _, tc := range tests {

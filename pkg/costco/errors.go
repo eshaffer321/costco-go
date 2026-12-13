@@ -147,10 +147,17 @@ func cleanText(raw string, maxRunes int) string {
 	}
 	line = strings.Join(strings.Fields(line), " ")
 	line = stripB2CTrailers(line)
-	if line == "" || strings.ContainsAny(line, "{}<") {
+	if line == "" || strings.ContainsAny(line, "{}<") || isStructuredJSONArray(raw, line) {
 		return ""
 	}
 	return truncateRunes(line, maxRunes)
+}
+
+func isStructuredJSONArray(raw, line string) bool {
+	if !strings.HasPrefix(line, "[") {
+		return false
+	}
+	return json.Valid([]byte(line)) || json.Valid([]byte(strings.TrimSpace(raw)))
 }
 
 func firstNonEmptyLine(s string) string {
