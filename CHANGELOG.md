@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- **Thread-safe & context-aware token refresh**: Deduplicated concurrent expired-token refreshes in `pkg/costco/client.go` with an in-flight singleflight coordinator (`refreshCall`) so concurrent callers trigger a single HTTP refresh request and share the result, eliminated the unlocked read data race on `c.tokenExpiry` during refresh logging and persistence, serialized memory/disk token updates with `saveMu`, and propagated caller context into refresh requests via `http.NewRequestWithContext` with reference-counted waiter cancellation.
+
+[0.4.1]: https://github.com/eshaffer321/costco-go/compare/v0.4.0...v0.4.1
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
