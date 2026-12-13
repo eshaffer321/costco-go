@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **Typed Authentication Errors (`ErrAuth`, `*AuthError`)**: Exported sentinel `ErrAuth` and structured `*AuthError` (`StatusCode`, `Code`, `Description`, `Unwrap() error`) in `pkg/costco/errors.go` for missing tokens, missing refresh tokens, rejected token refreshes (`4xx` excluding `429`), and GraphQL HTTP `401`/`403` responses, allowing callers to classify auth failures via `errors.Is` / `errors.As` while keeping `429`, `5xx`, network, and decode errors non-`ErrAuth`.
+
+### Changed
+- **Sanitized Library Auth Errors & CLI Hint Relocation**: Parsed Azure AD B2C OAuth2 error JSON into concise single-line descriptions (stripping `\r\n`, `Correlation ID`, `Timestamp`, `Trace ID`, raw JSON/HTML, and the duplicated `"token refresh failed:"` prefix), removed `costco-cli -cmd import-token` hints from `pkg/costco` errors, and moved the CLI remediation hint into `cmd/costco-cli` when `errors.Is(err, costco.ErrAuth)`.
+- **Quiet Library Error Logging**: Downgraded all log-and-return `Error` calls in `pkg/costco/client.go` to `Debug` (logging status code and bounded raw response bodies only at `Debug`) so callers running with `WARN`-level loggers control error logging and presentation.
+
+[0.4.0]: https://github.com/eshaffer321/costco-go/compare/v0.3.17...v0.4.0
+
 ## [0.3.17] - 2026-12-13
 
 ### Fixed
