@@ -2345,6 +2345,62 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 		})
 	})
 
+	t.Run("panic in refresh debug logger clears refreshInFlight for later callers", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		newIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+		var panicOnce atomic.Bool
+		panicOnce.Store(true)
+
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						respBytes, err := json.Marshal(TokenResponse{
+							IDToken:               newIDToken,
+							TokenType:             "Bearer",
+							RefreshToken:          "recovered-refresh-token",
+							RefreshTokenExpiresIn: 7776000,
+						})
+						if err != nil {
+							return nil, err
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(bytes.NewReader(respBytes)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+					}, nil
+				}),
+			},
+			logger: slog.New(&panicOnMsgHandler{
+				targetMsg: "token refresh needed",
+				should:    &panicOnce,
+			}),
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		assert.PanicsWithValue(t, "boom logger", func() {
+			_, _ = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		})
+
+		// Subsequent caller must not deadlock on an orphaned refreshInFlight.
+		panicOnce.Store(false)
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.NoError(t, err)
+		require.NotNil(t, receipts)
+	})
+
 	t.Run("nil context returns error without panic", func(t *testing.T) {
 		client := &Client{
 			token: &TokenResponse{
@@ -2387,3 +2443,21 @@ func (g *gatedReadCloser) Read(p []byte) (int, error) {
 func (g *gatedReadCloser) Close() error {
 	return nil
 }
+
+type panicOnMsgHandler struct {
+	targetMsg string
+	should    *atomic.Bool
+}
+
+func (h *panicOnMsgHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *panicOnMsgHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.targetMsg && h.should.Load() {
+		panic("boom logger")
+	}
+	return nil
+}
+
+func (h *panicOnMsgHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+
+func (h *panicOnMsgHandler) WithGroup(_ string) slog.Handler { return h }

@@ -180,7 +180,6 @@ func (c *Client) refreshTokenIfNeeded(ctx context.Context) error {
 	c.mu.Unlock()
 
 	if startRefresh {
-		c.getLogger().Debug("token refresh needed", slog.Bool("has_refresh_token", true))
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -195,6 +194,7 @@ func (c *Client) refreshTokenIfNeeded(ctx context.Context) error {
 				c.mu.Unlock()
 				close(call.done)
 			}()
+			c.getLogger().Debug("token refresh needed", slog.Bool("has_refresh_token", true))
 			call.err = c.refreshToken(refreshCtx)
 		}()
 	}
