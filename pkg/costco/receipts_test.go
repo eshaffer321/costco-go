@@ -572,4 +572,69 @@ func TestNetDiscounts(t *testing.T) {
 		assert.InDelta(t, 19.99, netted[0].Amount, 0.001)
 		assert.InDelta(t, 10.99, netted[1].Amount, 0.001)
 	})
+
+	t.Run("substring fallback picks first matching item in receipt order", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "18978", ItemDescription01: "KS SALMON", Amount: 16.74, Unit: 1},
+			{ItemNumber: "10579", ItemDescription01: "WILD SALMON", Amount: 34.28, Unit: 1},
+			{ItemNumber: "394634", ItemDescription01: "/SALMON", Amount: -6.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 2)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 10.74, netted[0].Amount, 0.001, "first matching item in receipt order should receive the discount")
+		assert.InDelta(t, 34.28, netted[1].Amount, 0.001, "later matching item should be unchanged")
+	})
+
+	t.Run("word overlap tie-break picks first matching item in receipt order", func(t *testing.T) {
+		// Both items share only the single >=3-char token "AAA" with "/AAA BATTERY"
+		// (score 1 each) and neither matches via item number, exact description, or substring.
+		items := []ReceiptItem{
+			{ItemNumber: "101", ItemDescription01: "DURACELL AAA", Amount: 20.99, Unit: 1},
+			{ItemNumber: "102", ItemDescription01: "KIRKLAND AAA", Amount: 14.99, Unit: 1},
+			{ItemNumber: "379938", ItemDescription01: "/AAA BATTERY", Amount: -2.50, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 2)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 18.49, netted[0].Amount, 0.001, "first tied candidate in receipt order should win")
+		assert.InDelta(t, 14.99, netted[1].Amount, 0.001, "second tied candidate should be unchanged")
+	})
+
+	t.Run("duplicate regular items match first occurrence in receipt order", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "1553261", ItemDescription01: "GUAC BOWL", Amount: 13.99, Unit: 1},
+			{ItemNumber: "1553261", ItemDescription01: "GUAC BOWL", Amount: 13.99, Unit: 1},
+			{ItemNumber: "363064", ItemDescription01: "/1553261", Amount: -4.00, Unit: -1},
+			{ItemNumber: "999001", ItemDescription01: "/GUAC BOWL", Amount: -2.00, Unit: -1},
+		}
+		netted, orphaned := NetDiscounts(items)
+		assert.Len(t, netted, 2)
+		assert.Len(t, orphaned, 0)
+		assert.InDelta(t, 7.99, netted[0].Amount, 0.001, "first occurrence should receive exact item-number and exact description discounts")
+		assert.InDelta(t, 13.99, netted[1].Amount, 0.001, "second occurrence should be unchanged")
+	})
+
+	t.Run("ambiguous receipt produces deterministic outcome across 100 calls", func(t *testing.T) {
+		items := []ReceiptItem{
+			{ItemNumber: "18978", ItemDescription01: "KS SALMON", Amount: 16.74, Unit: 1},
+			{ItemNumber: "10579", ItemDescription01: "WILD SALMON", Amount: 34.28, Unit: 1},
+			{ItemNumber: "101", ItemDescription01: "DURACELL AAA", Amount: 20.99, Unit: 1},
+			{ItemNumber: "102", ItemDescription01: "KIRKLAND AAA", Amount: 14.99, Unit: 1},
+			{ItemNumber: "394634", ItemDescription01: "/SALMON", Amount: -6.00, Unit: -1},
+			{ItemNumber: "379938", ItemDescription01: "/AAA BATTERY", Amount: -2.50, Unit: -1},
+		}
+		for i := 0; i < 100; i++ {
+			netted, orphaned := NetDiscounts(items)
+			if !assert.Len(t, netted, 4, "call %d", i) || !assert.Empty(t, orphaned, "call %d", i) {
+				t.FailNow()
+			}
+			if !assert.InDelta(t, 10.74, netted[0].Amount, 0.001, "call %d: KS SALMON", i) ||
+				!assert.InDelta(t, 34.28, netted[1].Amount, 0.001, "call %d: WILD SALMON", i) ||
+				!assert.InDelta(t, 18.49, netted[2].Amount, 0.001, "call %d: DURACELL AAA", i) ||
+				!assert.InDelta(t, 14.99, netted[3].Amount, 0.001, "call %d: KIRKLAND AAA", i) {
+				t.FailNow()
+			}
+		}
+	})
 }

@@ -147,37 +147,45 @@ func (item *ReceiptItem) GetParentItemNumber() string {
 // NetDiscounts matches each discount to its parent using these strategies in order:
 //
 //  1. Exact item-number match — ItemDescription01 (e.g. "/1553261") or
-//     FrenchItemDescription1 (e.g. "/2054962") → item number
+//     FrenchItemDescription1 (e.g. "/2054962") → item number (first in receipt order)
 //  2. Positional fallback for "/ MULTIPLE" when no item number matched —
 //     immediately preceding non-discount item in the same department when
 //     applying the discount keeps its amount non-negative
 //  3. Exact description match (case-insensitive) — "/AAA BATTERY" → item "AAA BATTERY"
+//     (first in receipt order)
 //  4. Substring/contains match (case-insensitive) — "/AAA BATTERY" → "AA/AAA BATTERY"
+//     (first matching item in receipt order)
 //  5. Word-overlap match — picks the item whose description shares the most words
-//     (≥3 chars) with the coupon reference. Handles cases like "/AAA BATTERY"
-//     matching "DURACELL AAA" via the shared token "AAA".
+//     (≥3 chars) with the coupon reference (ties go to the first matching item in
+//     receipt order). Handles cases like "/AAA BATTERY" matching "DURACELL AAA"
+//     via the shared token "AAA".
 //
 // Returns:
 //   - netted: regular (non-discount) items with prices adjusted
 //   - orphaned: discount items that could not be matched to any parent
 func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []ReceiptItem) {
-	// Index non-discount items by item number and by upper-cased description.
-	type entry struct {
-		idx int // index into netted slice (built in first pass)
-	}
-	byNumber := make(map[string]*entry)
-	byDesc := make(map[string]*entry)
+	// Index non-discount items by item number and by upper-cased description, keeping
+	// the first occurrence in receipt order. nettedDescs mirrors netted in receipt
+	// order so fallback scans are deterministic.
+	byNumber := make(map[string]int)
+	byDesc := make(map[string]int)
+	nettedDescs := make([]string, 0, len(items))
 	prevNettedIdx := make([]int, len(items))
 	lastRegular := -1
 
 	for i, item := range items {
 		prevNettedIdx[i] = lastRegular
 		if !item.IsDiscount() {
+			upperDesc := strings.ToUpper(strings.TrimSpace(item.ItemDescription01))
 			netted = append(netted, item)
+			nettedDescs = append(nettedDescs, upperDesc)
 			lastRegular = len(netted) - 1
-			e := &entry{idx: lastRegular}
-			byNumber[item.ItemNumber] = e
-			byDesc[strings.ToUpper(strings.TrimSpace(item.ItemDescription01))] = e
+			if _, exists := byNumber[item.ItemNumber]; !exists {
+				byNumber[item.ItemNumber] = lastRegular
+			}
+			if _, exists := byDesc[upperDesc]; !exists {
+				byDesc[upperDesc] = lastRegular
+			}
 		}
 	}
 
@@ -194,14 +202,14 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 		alt := stripSlashRef(item.FrenchItemDescription1)
 
 		// 1a. Item number match on ItemDescription01.
-		if e, ok := byNumber[primary]; ok {
-			netted[e.idx].Amount += item.Amount
+		if idx, ok := byNumber[primary]; ok {
+			netted[idx].Amount += item.Amount
 			continue
 		}
 		// 1b. Item number match on FrenchItemDescription1.
 		if alt != "" {
-			if e, ok := byNumber[alt]; ok {
-				netted[e.idx].Amount += item.Amount
+			if idx, ok := byNumber[alt]; ok {
+				netted[idx].Amount += item.Amount
 				continue
 			}
 		}
@@ -215,21 +223,21 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 			continue
 		}
 		// 3. Exact description match.
-		if e, ok := byDesc[upperPrimary]; ok {
-			netted[e.idx].Amount += item.Amount
+		if idx, ok := byDesc[upperPrimary]; ok {
+			netted[idx].Amount += item.Amount
 			continue
 		}
-		// 4. Substring/contains match.
+		// 4. Substring/contains match in receipt order.
 		// Forward direction (desc contains ref) is preferred and unambiguous.
 		// Reverse direction (ref contains desc) is also accepted but only when the
 		// description is at least half the length of the reference, so a very short
 		// item description can't vacuously match a long coupon token.
 		matched := false
-		for desc, e := range byDesc {
+		for idx, desc := range nettedDescs {
 			forward := strings.Contains(desc, upperPrimary)
 			reverse := strings.Contains(upperPrimary, desc) && len(desc) >= len(upperPrimary)/2
 			if forward || reverse {
-				netted[e.idx].Amount += item.Amount
+				netted[idx].Amount += item.Amount
 				matched = true
 				break
 			}
@@ -237,13 +245,14 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 		if matched {
 			continue
 		}
-		// 5. Word-overlap match: score each candidate by how many significant words
-		// (≥3 chars) from the coupon reference appear in the item description.
-		// Pick the highest-scoring candidate; ties keep the first encountered.
+		// 5. Word-overlap match in receipt order: score each candidate by how many
+		// significant words (≥3 chars) from the coupon reference appear in the item
+		// description. Pick the highest-scoring candidate; ties keep the first
+		// encountered in receipt order.
 		refWords := strings.Fields(upperPrimary)
 		bestIdx := -1
 		bestScore := 0
-		for desc, e := range byDesc {
+		for idx, desc := range nettedDescs {
 			score := 0
 			for _, word := range refWords {
 				if len(word) >= 3 && strings.Contains(desc, word) {
@@ -252,7 +261,7 @@ func NetDiscounts(items []ReceiptItem) (netted []ReceiptItem, orphaned []Receipt
 			}
 			if score > bestScore {
 				bestScore = score
-				bestIdx = e.idx
+				bestIdx = idx
 			}
 		}
 		if bestScore > 0 {
