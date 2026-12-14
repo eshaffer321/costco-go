@@ -1,6 +1,6 @@
 # Costco Go Client
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.5.0)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.6.0)
 
 A Go client library and CLI for accessing Costco order history and receipt data via their GraphQL API.
 
@@ -25,7 +25,7 @@ go get github.com/eshaffer321/costco-go/pkg/costco
 Or install a specific version:
 
 ```bash
-go get github.com/eshaffer321/costco-go/pkg/costco@v0.5.0
+go get github.com/eshaffer321/costco-go/pkg/costco@v0.6.0
 ```
 
 ## Library Usage
@@ -82,6 +82,23 @@ func main() {
 	fmt.Printf("Receipt total: $%.2f with %d items\n", receipt.Total, receipt.TotalItemCount)
 }
 ```
+
+### Multiple Accounts / Custom Config Directory
+
+To manage multiple Costco logins concurrently (for example, primary and secondary household members), pass a distinct `ConfigDir` per `costco.Client` and use the directory-scoped persistence helpers (`LoadConfigFromDir`, `SaveConfigToDir`, `LoadTokensFromDir`, `SaveTokensToDir`, `ClearTokensInDir`, `GetConfigInfoForDir`):
+
+```go
+primaryClient := costco.NewClient(costco.Config{
+	WarehouseNumber: "847",
+	ConfigDir:       "/path/to/.costco/accounts/primary",
+})
+secondaryClient := costco.NewClient(costco.Config{
+	WarehouseNumber: "847",
+	ConfigDir:       "/path/to/.costco/accounts/secondary",
+})
+```
+
+Each client loads and refreshes tokens exclusively in its own `ConfigDir` without touching `~/.costco/tokens.json`. Leave `ConfigDir` empty to keep the default `~/.costco` directory.
 
 ### Handling Authentication Errors
 
@@ -233,15 +250,26 @@ You can also pipe it in non-interactively:
 cat token.json | ./costco-cli -cmd import-token
 ```
 
-The command will confirm the token was saved and show the expiry times:
+The command will confirm the token was saved to the resolved target path and show the expiry times:
 
 ```
-✓ Tokens saved to ~/.costco/tokens.json
+✓ Tokens saved to /Users/you/.costco/tokens.json
   ID token valid until:      2026-04-23 14:53:00 MDT
   Refresh token valid until: 2026-07-22 14:38:00 MDT
 ```
 
 Once tokens are saved, all CLI commands work without any further authentication steps. When the refresh token expires (~90 days), repeat Step 2.
+
+#### Managing Multiple Accounts in the CLI
+
+Use `-account <name>` (alphanumeric, `-`, and `_` only) to store and use credentials under `~/.costco/accounts/<name>`, or pass `-config-dir <dir>` for an arbitrary directory (the two flags cannot be combined):
+
+```bash
+./costco-cli -account spouse -cmd setup
+./costco-cli -account spouse -cmd import-token
+./costco-cli -account spouse -cmd info
+./costco-cli -account spouse -cmd receipts
+```
 
 ### Get online orders
 
@@ -285,6 +313,8 @@ Once tokens are saved, all CLI commands work without any further authentication 
 ### CLI Flags
 
 - `-cmd`: Command to run: `setup`, `import-token`, `info`, `orders`, `receipts`, `receipt-detail`
+- `-account`: Named account storing credentials in `~/.costco/accounts/<name>` (must match `^[a-zA-Z0-9_-]+$`; mutually exclusive with `-config-dir`)
+- `-config-dir`: Custom directory for `config.json` and `tokens.json` (mutually exclusive with `-account`)
 - `-start`: Start date in YYYY-MM-DD format
 - `-end`: End date in YYYY-MM-DD format
 - `-barcode`: Receipt barcode (required for `receipt-detail`)
