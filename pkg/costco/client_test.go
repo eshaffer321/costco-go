@@ -25,14 +25,12 @@ import (
 
 func TestNewClient(t *testing.T) {
 	config := Config{
-		Email:           "test@example.com",
 		WarehouseNumber: "847",
 	}
 
 	client := NewClient(config)
 
 	assert.NotNil(t, client)
-	assert.Equal(t, config.Email, client.config.Email)
 	assert.Equal(t, config.WarehouseNumber, client.config.WarehouseNumber)
 	assert.Equal(t, 5*time.Minute, client.config.TokenRefreshBuffer)
 }
@@ -68,7 +66,6 @@ func TestRefreshToken(t *testing.T) {
 			},
 		},
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -157,7 +154,6 @@ func TestGetOnlineOrders(t *testing.T) {
 			},
 		},
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -258,7 +254,6 @@ func TestGetReceiptDetail(t *testing.T) {
 			},
 		},
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -367,7 +362,6 @@ func TestClientWithLogger(t *testing.T) {
 
 	// Create client with custom logger
 	config := Config{
-		Email:              "test@example.com",
 		WarehouseNumber:    "847",
 		TokenRefreshBuffer: 5 * time.Minute,
 		Logger:             logger,
@@ -435,7 +429,6 @@ func TestClientWithoutLogger(t *testing.T) {
 
 	// Create client without logger (nil logger)
 	config := Config{
-		Email:              "test@example.com",
 		WarehouseNumber:    "847",
 		TokenRefreshBuffer: 5 * time.Minute,
 		Logger:             nil, // Explicitly nil
@@ -517,7 +510,6 @@ func TestClientLoggerWithJSON(t *testing.T) {
 	defer server.Close()
 
 	config := Config{
-		Email:              "test@example.com",
 		WarehouseNumber:    "847",
 		TokenRefreshBuffer: 5 * time.Minute,
 		Logger:             logger,
@@ -556,7 +548,6 @@ func TestRefreshTokenIfNeeded_LogsExpiringSoonAtDebugNotWarn(t *testing.T) {
 
 	client := &Client{
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -875,7 +866,6 @@ func TestRefreshToken_UsesPolicyFromIDToken(t *testing.T) {
 					}),
 				},
 				config: Config{
-					Email:              "test@example.com",
 					WarehouseNumber:    "847",
 					TokenRefreshBuffer: 5 * time.Minute,
 				},
@@ -922,7 +912,6 @@ func newTestClientWithRoundTrip(rt roundTripFunc) *Client {
 	return &Client{
 		httpClient: &http.Client{Transport: rt},
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -1156,7 +1145,6 @@ func TestGetReceipts_ErrorPathsSendSingleRequestAndPreserveChain(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -1725,7 +1713,6 @@ func TestConcurrentTokenRefresh_SingleRefreshRequest(t *testing.T) {
 			}),
 		},
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -1816,7 +1803,6 @@ func TestConcurrentTokenRefresh_SharesErrorAndAllowsRetry(t *testing.T) {
 			}),
 		},
 		config: Config{
-			Email:              "test@example.com",
 			WarehouseNumber:    "847",
 			TokenRefreshBuffer: 5 * time.Minute,
 		},
@@ -1887,7 +1873,6 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -1942,7 +1927,6 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -1982,7 +1966,6 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -2053,7 +2036,6 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -2154,7 +2136,6 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -2271,7 +2252,6 @@ func TestRefreshToken_ContextCancellation(t *testing.T) {
 				}),
 			},
 			config: Config{
-				Email:              "test@example.com",
 				WarehouseNumber:    "847",
 				TokenRefreshBuffer: 5 * time.Minute,
 			},
@@ -2461,3 +2441,125 @@ func (h *panicOnMsgHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *panicOnMsgHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
 
 func (h *panicOnMsgHandler) WithGroup(_ string) slog.Handler { return h }
+
+func TestNewClient_DefaultWarehouse(t *testing.T) {
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
+
+	tests := []struct {
+		name            string
+		warehouseNumber string
+		wantWarehouse   string
+	}{
+		{
+			name:            "empty defaults to DefaultWarehouse",
+			warehouseNumber: "",
+			wantWarehouse:   DefaultWarehouse,
+		},
+		{
+			name:            "whitespace-only defaults to DefaultWarehouse",
+			warehouseNumber: "   \t\n ",
+			wantWarehouse:   DefaultWarehouse,
+		},
+		{
+			name:            "explicit warehouse is preserved",
+			warehouseNumber: "123",
+			wantWarehouse:   "123",
+		},
+		{
+			name:            "explicit warehouse with surrounding whitespace is trimmed",
+			warehouseNumber: " 123 ",
+			wantWarehouse:   "123",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient(Config{
+				WarehouseNumber: tc.warehouseNumber,
+			})
+			assert.Equal(t, tc.wantWarehouse, client.config.WarehouseNumber)
+		})
+	}
+}
+
+func TestGetOnlineOrders_WarehouseNumberSentInGraphQLRequest(t *testing.T) {
+	tests := []struct {
+		name            string
+		warehouseNumber string
+		wantWarehouse   string
+	}{
+		{
+			name:            "empty config sends DefaultWarehouse",
+			warehouseNumber: "",
+			wantWarehouse:   DefaultWarehouse,
+		},
+		{
+			name:            "whitespace-only config sends DefaultWarehouse",
+			warehouseNumber: "   ",
+			wantWarehouse:   DefaultWarehouse,
+		},
+		{
+			name:            "explicit warehouse is sent as configured",
+			warehouseNumber: "123",
+			wantWarehouse:   "123",
+		},
+		{
+			name:            "explicit warehouse is trimmed before sending",
+			warehouseNumber: " 123 ",
+			wantWarehouse:   "123",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
+
+			var capturedWarehouse any
+			var requestCount int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "/graphql", r.URL.Path)
+				requestCount++
+
+				var req GraphQLRequest
+				err := json.NewDecoder(r.Body).Decode(&req)
+				require.NoError(t, err)
+				capturedWarehouse = req.Variables["warehouseNumber"]
+
+				resp := map[string]interface{}{
+					"data": map[string]interface{}{
+						"getOnlineOrders": []map[string]interface{}{
+							{
+								"pageNumber":           1,
+								"pageSize":             10,
+								"totalNumberOfRecords": 0,
+								"bcOrders":             []interface{}{},
+							},
+						},
+					},
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(resp)
+			}))
+			defer server.Close()
+
+			client := NewClient(Config{
+				WarehouseNumber: tc.warehouseNumber,
+			})
+			client.httpClient = &http.Client{
+				Transport: &testTransport{
+					baseURL: server.URL,
+				},
+			}
+			client.token = &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+				RefreshToken: "test-refresh-token",
+			}
+			client.tokenExpiry = time.Now().Add(1 * time.Hour)
+
+			_, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+			require.NoError(t, err)
+			assert.Equal(t, 1, requestCount)
+			assert.Equal(t, tc.wantWarehouse, capturedWarehouse)
+		})
+	}
+}

@@ -70,7 +70,6 @@ func TestFormatCommandError_RealClientAuthError(t *testing.T) {
 	withTempConfig(t)
 
 	client := costco.NewClient(costco.Config{
-		Email:           "test@example.com",
 		WarehouseNumber: "847",
 	})
 

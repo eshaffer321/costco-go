@@ -55,7 +55,6 @@ func (c *Client) getLogger() *slog.Logger {
 // If tokens exist in ~/.costco/tokens.json, they will be automatically loaded and used.
 //
 // Configuration options:
-//   - Email: Costco account email (required)
 //   - Password: Costco account password (required)
 //   - WarehouseNumber: Default warehouse (default: "847")
 //   - TokenRefreshBuffer: How early to refresh tokens before expiry (default: 5 minutes)
@@ -64,7 +63,6 @@ func (c *Client) getLogger() *slog.Logger {
 // Example:
 //
 //	config := costco.Config{
-//	    Email:              "user@example.com",
 //	    Password:           "password",
 //	    WarehouseNumber:    "847",
 //	    TokenRefreshBuffer: 5 * time.Minute,
@@ -72,6 +70,11 @@ func (c *Client) getLogger() *slog.Logger {
 //	}
 //	client := costco.NewClient(config)
 func NewClient(config Config) *Client {
+	config.WarehouseNumber = strings.TrimSpace(config.WarehouseNumber)
+	if config.WarehouseNumber == "" {
+		config.WarehouseNumber = DefaultWarehouse
+	}
+
 	if config.TokenRefreshBuffer == 0 {
 		config.TokenRefreshBuffer = 5 * time.Minute
 	}

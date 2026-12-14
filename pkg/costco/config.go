@@ -38,13 +38,12 @@ func ensureConfigDir() error {
 }
 
 // SaveConfig persists user configuration to disk at ~/.costco/config.json.
-// The config file stores non-sensitive settings like email and warehouse number.
+// The config file stores non-sensitive settings such as the default warehouse number.
 // The file is created with 0600 permissions (user read/write only).
 //
 // Example:
 //
 //	config := &costco.StoredConfig{
-//	    Email:           "user@example.com",
 //	    WarehouseNumber: "847",
 //	}
 //	err := costco.SaveConfig(config)
@@ -78,7 +77,7 @@ func SaveConfig(config *StoredConfig) error {
 //	    return err
 //	}
 //	if config != nil {
-//	    fmt.Printf("Email: %s\n", config.Email)
+//	    fmt.Printf("Warehouse: %s\n", config.WarehouseNumber)
 //	}
 func LoadConfig() (*StoredConfig, error) {
 	configPath, err := getConfigPath()
