@@ -19,67 +19,67 @@ A Go client library and CLI for accessing Costco order history and receipt data 
 Install the latest version:
 
 ```bash
-go get github.com/costco-go/pkg/costco
+go get github.com/eshaffer321/costco-go/pkg/costco
 ```
 
 Or install a specific version:
 
 ```bash
-go get github.com/costco-go/pkg/costco@v0.1.0
+go get github.com/eshaffer321/costco-go/pkg/costco@v0.5.0
 ```
 
 ## Library Usage
+
+Tokens are loaded automatically from `~/.costco/tokens.json` — bootstrap them once with `costco-cli -cmd import-token` (see [Authentication Setup](#authentication-setup)).
 
 ```go
 package main
 
 import (
-    "context"
-    "fmt"
-    "log"
-    "time"
+	"context"
+	"fmt"
+	"log"
+	"time"
 
-    "github.com/costco-go/pkg/costco"
+	"github.com/eshaffer321/costco-go/pkg/costco"
 )
 
 func main() {
-    config := costco.Config{
-        Email:              "your-email@example.com",
-        Password:           "your-password",
-        WarehouseNumber:    "847", // Your local warehouse number
-        TokenRefreshBuffer: 5 * time.Minute,
-    }
+	config := costco.Config{
+		WarehouseNumber:    "847", // Your local warehouse number
+		TokenRefreshBuffer: 5 * time.Minute,
+	}
 
-    client := costco.NewClient(config)
-    ctx := context.Background()
+	client := costco.NewClient(config)
+	ctx := context.Background()
 
-    // Get online orders
-    orders, err := client.GetOnlineOrders(ctx, "2025-01-01", "2025-01-31", 1, 10)
-    if err != nil {
-        log.Fatal(err)
-    }
+	// Get online orders
+	orders, err := client.GetOnlineOrders(ctx, "2025-01-01", "2025-01-31", 1, 10)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    for _, order := range orders.BCOrders {
-        fmt.Printf("Order %s: $%.2f\n", order.OrderNumber, order.OrderTotal)
-    }
+	for _, order := range orders.BCOrders {
+		fmt.Printf("Order %s: $%.2f\n", order.OrderNumber, order.OrderTotal)
+	}
 
-    // Get receipts
-    receipts, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
-    if err != nil {
-        log.Fatal(err)
-    }
+	// Get receipts
+	receipts, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    for _, receipt := range receipts.Receipts {
-        fmt.Printf("Receipt from %s: $%.2f\n", receipt.TransactionDateTime, receipt.Total)
-    }
+	for _, receipt := range receipts.Receipts {
+		fmt.Printf("Receipt from %s: $%.2f\n", receipt.TransactionDateTime, receipt.Total)
+	}
 
-    // Get detailed receipt
-    receipt, err := client.GetReceiptDetail(ctx, "21134300501862509051323", "warehouse")
-    if err != nil {
-        log.Fatal(err)
-    }
+	// Get detailed receipt
+	receipt, err := client.GetReceiptDetail(ctx, "21134300501862509051323", "warehouse")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    fmt.Printf("Receipt total: $%.2f with %d items\n", receipt.Total, receipt.TotalItemCount)
+	fmt.Printf("Receipt total: $%.2f with %d items\n", receipt.Total, receipt.TotalItemCount)
 }
 ```
 
@@ -88,13 +88,13 @@ func main() {
 Missing tokens, rejected token refreshes (`4xx` except `429`), and GraphQL HTTP `401`/`403` responses return a `*costco.AuthError` wrapping `costco.ErrAuth`:
 
 ```go
-orders, err := client.GetOnlineOrders(ctx, "2025-01-01", "2025-01-31", 1, 10)
+_, err := client.GetOnlineOrders(ctx, "2025-01-01", "2025-01-31", 1, 10)
 if errors.Is(err, costco.ErrAuth) {
-    var authErr *costco.AuthError
-    if errors.As(err, &authErr) {
-        log.Printf("re-authentication required (status=%d code=%s): %s",
-            authErr.StatusCode, authErr.Code, authErr.Description)
-    }
+	var authErr *costco.AuthError
+	if errors.As(err, &authErr) {
+		log.Printf("re-authentication required (status=%d code=%s): %s",
+			authErr.StatusCode, authErr.Code, authErr.Description)
+	}
 }
 ```
 
@@ -107,9 +107,7 @@ The client supports optional logger injection using Go's standard `log/slog` pac
 ```go
 // Logs are silently discarded (default behavior)
 config := costco.Config{
-    Email:           "your-email@example.com",
-    Password:        "your-password",
-    WarehouseNumber: "847",
+	WarehouseNumber: "847",
 }
 client := costco.NewClient(config)
 ```
@@ -117,26 +115,33 @@ client := costco.NewClient(config)
 ### With Custom Logger
 
 ```go
-import (
-    "log/slog"
-    "os"
+package main
 
-    "github.com/costco-go/pkg/costco"
+import (
+	"context"
+	"log"
+	"log/slog"
+	"os"
+
+	"github.com/eshaffer321/costco-go/pkg/costco"
 )
 
-// Create a text logger that outputs to stdout
-logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-    Level: slog.LevelInfo,
-}))
+func main() {
+	// Create a text logger that outputs to stdout
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
 
-config := costco.Config{
-    Email:           "your-email@example.com",
-    Password:        "your-password",
-    WarehouseNumber: "847",
-    Logger:          logger,
+	config := costco.Config{
+		WarehouseNumber: "847",
+		Logger:          logger,
+	}
+
+	client := costco.NewClient(config)
+	if _, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10); err != nil {
+		log.Fatal(err)
+	}
 }
-
-client := costco.NewClient(config)
 ```
 
 ### JSON Logging
@@ -145,14 +150,12 @@ For structured JSON logs, use `slog.NewJSONHandler`:
 
 ```go
 logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-    Level: slog.LevelDebug, // Include debug logs
+	Level: slog.LevelDebug, // Include debug logs
 }))
 
 config := costco.Config{
-    Email:           "your-email@example.com",
-    Password:        "your-password",
-    WarehouseNumber: "847",
-    Logger:          logger,
+	WarehouseNumber: "847",
+	Logger:          logger,
 }
 
 client := costco.NewClient(config)
@@ -177,7 +180,6 @@ All logs use structured key-value pairs for easy parsing and filtering:
   "time": "2025-01-15T10:30:00Z",
   "level": "INFO",
   "msg": "fetching online orders",
-  "client": "costco",
   "start_date": "2025-01-01",
   "end_date": "2025-01-31",
   "page_number": 1,
@@ -185,7 +187,7 @@ All logs use structured key-value pairs for easy parsing and filtering:
 }
 ```
 
-Every log message includes a `client=costco` attribute for easy identification in multi-client applications.
+To identify logs in multi-client applications, attach scoping attributes to your logger before passing it in (for example, `logger.With("system", "costco")`).
 
 ## CLI Usage
 
@@ -199,7 +201,7 @@ go build -o costco-cli ./cmd/costco-cli
 
 Authentication requires a valid token from Costco's OAuth2 endpoint. Tokens are stored in `~/.costco/tokens.json` and automatically refreshed (refresh tokens are valid for ~90 days).
 
-**Step 1 — Store your email and warehouse number:**
+**Step 1 — Configure your default warehouse number:**
 
 ```bash
 ./costco-cli -cmd setup
@@ -289,6 +291,7 @@ Once tokens are saved, all CLI commands work without any further authentication 
 - `-page`: Page number for orders (default: 1)
 - `-size`: Page size for orders (default: 10)
 - `-json`: Output results as JSON
+- `-token-file`: Path to a file containing the token JSON (for `import-token`)
 
 ## Running Tests
 
@@ -347,7 +350,7 @@ Return items also have negative amounts, but they differ from discounts:
 
 ### Helper Methods
 
-The library provides two helper methods to identify and process discount items:
+The library provides helper methods to identify and net discount items:
 
 #### IsDiscount()
 
@@ -355,11 +358,11 @@ Returns `true` if a line item is a discount:
 
 ```go
 for _, item := range receipt.ItemArray {
-    if item.IsDiscount() {
-        fmt.Printf("Found discount: $%.2f\n", math.Abs(item.Amount))
-        continue
-    }
-    // Process regular items...
+	if item.IsDiscount() {
+		fmt.Printf("Found discount: $%.2f\n", math.Abs(item.Amount))
+		continue
+	}
+	// Process regular items...
 }
 ```
 
@@ -369,18 +372,30 @@ Returns the item number that the discount applies to:
 
 ```go
 for _, item := range receipt.ItemArray {
-    if item.IsDiscount() {
-        parentItemNum := item.GetParentItemNumber()
-        fmt.Printf("Discount of $%.2f applies to item %s\n",
-            math.Abs(item.Amount),
-            parentItemNum)
-    }
+	if item.IsDiscount() {
+		parentItemNum := item.GetParentItemNumber()
+		fmt.Printf("Discount of $%.2f applies to item %s\n",
+			math.Abs(item.Amount),
+			parentItemNum)
+	}
 }
+```
+
+#### NetDiscounts()
+
+Applies discount line items to their parent items automatically and returns the netted regular items along with any unmatched discounts:
+
+```go
+netted, orphaned := costco.NetDiscounts(receipt.ItemArray)
+for _, item := range netted {
+	fmt.Printf("%s: $%.2f\n", item.ItemDescription01, item.Amount)
+}
+fmt.Printf("Unmatched discounts: %d\n", len(orphaned))
 ```
 
 ### Example: Calculating Net Item Amounts
 
-Here's how to build a map of items with discounts applied:
+If you prefer to aggregate net amounts by item number directly:
 
 ```go
 // Build net amounts map
@@ -388,20 +403,20 @@ itemAmounts := make(map[string]float64)
 itemDescs := make(map[string]string)
 
 for _, item := range receipt.ItemArray {
-    if item.IsDiscount() {
-        // Apply discount to parent item
-        parentNum := item.GetParentItemNumber()
-        itemAmounts[parentNum] += item.Amount
-    } else {
-        // Add regular item
-        itemAmounts[item.ItemNumber] += item.Amount
-        itemDescs[item.ItemNumber] = item.ItemDescription01
-    }
+	if item.IsDiscount() {
+		// Apply discount to parent item
+		parentNum := item.GetParentItemNumber()
+		itemAmounts[parentNum] += item.Amount
+	} else {
+		// Add regular item
+		itemAmounts[item.ItemNumber] += item.Amount
+		itemDescs[item.ItemNumber] = item.ItemDescription01
+	}
 }
 
 // Now process items with net amounts
 for itemNum, netAmount := range itemAmounts {
-    fmt.Printf("%s: $%.2f\n", itemDescs[itemNum], netAmount)
+	fmt.Printf("%s: $%.2f\n", itemDescs[itemNum], netAmount)
 }
 ```
 

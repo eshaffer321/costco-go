@@ -6,33 +6,44 @@ This document contains important information for AI assistants (like Claude) wor
 
 This is a Go client library and CLI for accessing Costco order history and receipt data via their GraphQL API. The library handles OAuth2 authentication, automatic token refresh, and provides a clean Go interface for fetching orders and receipts.
 
-## ⚠️ Known Issue: Password Grant Authentication
+## Authentication
 
-**Status:** Password-based authentication (`grant_type=password`) does NOT work with Costco's current OAuth2 setup.
+Password-based authentication (`grant_type=password`) was removed in v0.3.11 because Costco's Azure AD B2C endpoint requires Authorization Code flow with PKCE rather than password grant.
 
-**Why:** Costco's OAuth2 endpoint requires Authorization Code flow with PKCE, not the password grant that costco-go currently implements. Attempting password grant authentication results in Azure AD B2C errors about unsupported scopes.
-
-**Workaround:** Use token import from browser instead:
+Authentication uses browser token import with automatic token refresh:
 ```bash
 costco-cli -cmd import-token
-# Paste OAuth response JSON from browser, press Ctrl+D
+# Opens $EDITOR (or pass -token-file / pipe OAuth token JSON via stdin)
 ```
 
-**Future Work:** Either (a) implement Authorization Code flow with browser redirect, or (b) remove password grant entirely and document token import as the only supported method. Current approach is broken and misleading.
+Imported tokens are persisted to `~/.costco/tokens.json` (0600 permissions) and automatically refreshed before expiry while the refresh token remains valid (~90 days).
 
 ## Project Structure
 
 ```
 costco-go/
 ├── cmd/costco-cli/           # CLI application
-│   └── main.go               # CLI entry point
+│   ├── main.go               # CLI entry point and command dispatch
+│   ├── setup.go              # Interactive configuration setup
+│   ├── import.go             # Browser token import command
+│   └── *_test.go             # CLI tests
 ├── pkg/costco/               # Core library package
-│   ├── client.go             # Main client implementation
-│   ├── auth.go               # Authentication logic
-│   ├── orders.go             # Order-related operations
-│   ├── receipts.go           # Receipt-related operations
-│   ├── constants.go          # API constants and configuration
-│   └── *_test.go             # Test files
+│   ├── analytics.go          # Analytics response types
+│   ├── client.go             # Main client, token refresh, and GraphQL execution
+│   ├── config.go             # Config and token persistence (~/.costco/)
+│   ├── constants.go          # API constants, endpoints, and library version
+│   ├── errors.go             # Typed auth errors (ErrAuth, AuthError) and HTTP error formatting
+│   ├── graphql.go            # GraphQL request/response and variable types
+│   ├── helpers.go            # High-level analytics helpers
+│   ├── interface.go          # CostcoClient interface definition
+│   ├── options.go            # Client configuration and token structs
+│   ├── orders.go             # Online order types
+│   ├── queries.go            # GraphQL query definitions
+│   ├── receipts.go           # Receipt types and discount netting helpers
+│   ├── token_import.go       # Raw OAuth token response importer
+│   ├── example_test.go       # Compiled GoDoc examples
+│   ├── test_helpers.go       # Shared test setup helpers
+│   └── *_test.go             # Unit and integration tests
 ├── CHANGELOG.md              # Version history
 ├── README.md                 # User documentation
 └── go.mod                    # Go module definition
@@ -94,7 +105,7 @@ Add a new section at the top of `CHANGELOG.md` following this format:
 ### Security
 - Security-related changes go here
 
-[X.Y.Z]: https://github.com/costco-go/compare/vX.Y.Z
+[X.Y.Z]: https://github.com/eshaffer321/costco-go/compare/vPREV...vX.Y.Z
 ```
 
 **Only include sections that have actual changes.** For example, if you only fixed bugs, just include the "Fixed" section.
@@ -103,7 +114,7 @@ Add a new section at the top of `CHANGELOG.md` following this format:
 Update the version badge in `README.md`:
 
 ```markdown
-[![Version](https://img.shields.io/badge/version-X.Y.Z-blue.svg)](https://github.com/costco-go/releases/tag/vX.Y.Z)
+[![Version](https://img.shields.io/badge/version-X.Y.Z-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/vX.Y.Z)
 ```
 
 ### Step 4: Create and Push Git Tag
@@ -367,11 +378,11 @@ func TestReceiptItem_ProcessingWorkflow(t *testing.T) { ... }
 
 ## Authentication Details
 
-The client uses Azure AD B2C OAuth2/OIDC flow:
-- Initial authentication requires email/password
-- Returns both access token and refresh token
-- Automatically refreshes tokens before expiry
-- Thread-safe token management with mutex locks
+The client uses Azure AD B2C OAuth2/OIDC tokens:
+- Initial tokens are imported from a browser session via `costco-cli -cmd import-token` (password grant was removed in v0.3.11)
+- Persists ID token and refresh token to `~/.costco/tokens.json` (0600 permissions)
+- Automatically refreshes expired ID tokens before expiry using the stored refresh token
+- Thread-safe, singleflight token refresh with mutex locks and context propagation
 
 ## API Constants
 
@@ -383,7 +394,7 @@ All API endpoints, client IDs, and configuration values are in `pkg/costco/const
 
 - Default: Silent mode using `io.Discard`
 - Optional: Inject custom `*slog.Logger` via `Config.Logger`
-- All logs include `client=costco` attribute for filtering
+- Scoping attributes are caller-owned: pass a pre-scoped logger (e.g., `logger.With("system", "costco")`) via `Config.Logger`; the library does not inject a fixed client attribute
 - Do not log-and-return at `Error` or `Warn` in `pkg/costco`: log returned failure diagnostics (including bounded non-200 HTTP response bodies) at `Debug` so callers control error logging, and reserve `Warn` for non-fatal swallowed errors (e.g., failed token persistence, skipped receipt detail fetches)
 
 ## Common Tasks
@@ -435,40 +446,40 @@ Before adding a new dependency, consider:
 
 ## Release Workflow Example
 
-Here's a complete example of releasing version 0.2.0 with a new feature:
+Here's a complete example of releasing version 0.3.0 with a new feature:
 
 ```bash
 # 1. Make your changes and test them
 go test ./pkg/costco -v
 
 # 2. Update pkg/costco/constants.go
-# Change: Version = "0.1.0"
-# To:     Version = "0.2.0"
+# Change: Version = "0.2.1"
+# To:     Version = "0.3.0"
 
 # 3. Update CHANGELOG.md
 # Add new section:
-## [0.2.0] - 2025-10-20
+## [0.3.0] - 2025-10-20
 
 ### Added
 - New method to fetch membership details
 
 # 4. Update README.md version badge
-# Change: version-0.1.0
-# To:     version-0.2.0
+# Change: version-0.2.1
+# To:     version-0.3.0
 
 # 5. Commit your changes
 git add .
-git commit -m "Release v0.2.0"
+git commit -m "Release v0.3.0"
 
 # 6. Create and push tag
-git tag v0.2.0 -m "Release v0.2.0 - Add membership details API"
+git tag v0.3.0 -m "Release v0.3.0 - Add membership details API"
 git push origin main
-git push origin v0.2.0
+git push origin v0.3.0
 ```
 
 Now users can install with:
 ```bash
-go get github.com/costco-go/pkg/costco@v0.2.0
+go get github.com/eshaffer321/costco-go/pkg/costco@v0.3.0
 ```
 
 ## Questions or Issues?
