@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReceiptItem_IsDiscount(t *testing.T) {
@@ -246,9 +247,13 @@ func TestReceiptItem_RealWorldDiscountExample(t *testing.T) {
 	assert.True(t, discountItem.IsDiscount(), "Discount item should be identified as a discount")
 	assert.Equal(t, "1553261", discountItem.GetParentItemNumber(), "Discount should reference guac item number")
 
-	// Verify we can calculate net amount
-	netAmount := guacItem.Amount + discountItem.Amount
-	assert.Equal(t, 9.99, netAmount, "Net amount should be 13.99 - 4.00 = 9.99")
+	// Verify NetDiscounts applies the discount to the parent item
+	netted, orphaned := NetDiscounts([]ReceiptItem{guacItem, discountItem})
+	require.Len(t, netted, 1, "Should have 1 netted item after applying discount")
+	assert.Empty(t, orphaned, "Discount should be matched, not orphaned")
+	assert.Equal(t, "1553261", netted[0].ItemNumber)
+	assert.Equal(t, "GUAC BOWL", netted[0].ItemDescription01)
+	assert.InDelta(t, 9.99, netted[0].Amount, 0.001, "Net amount should be 9.99")
 }
 
 func TestReceiptItem_RealWorldReturnExample(t *testing.T) {
@@ -293,38 +298,24 @@ func TestReceiptItem_ProcessingWorkflow(t *testing.T) {
 		},
 	}
 
-	// Test filtering out discounts
-	var regularItems []ReceiptItem
-	for _, item := range receipt.ItemArray {
-		if !item.IsDiscount() {
-			regularItems = append(regularItems, item)
-		}
-	}
+	netted, orphaned := NetDiscounts(receipt.ItemArray)
 
-	assert.Len(t, regularItems, 2, "Should have 2 regular items after filtering discounts")
-	assert.Equal(t, "GUAC BOWL", regularItems[0].ItemDescription01)
-	assert.Equal(t, "BROCCOLI", regularItems[1].ItemDescription01)
+	require.Len(t, netted, 2, "Should have 2 regular items after netting discounts")
+	assert.Empty(t, orphaned, "All discounts should be matched to parent items")
 
-	// Test building net amounts map
-	itemAmounts := make(map[string]float64)
-	for _, item := range receipt.ItemArray {
-		if item.IsDiscount() {
-			parentNum := item.GetParentItemNumber()
-			itemAmounts[parentNum] += item.Amount
-		} else {
-			itemAmounts[item.ItemNumber] += item.Amount
-		}
-	}
+	assert.Equal(t, "1553261", netted[0].ItemNumber)
+	assert.Equal(t, "GUAC BOWL", netted[0].ItemDescription01)
+	assert.InDelta(t, 9.99, netted[0].Amount, 0.001, "Guac should have net amount of 9.99")
 
-	assert.Equal(t, 9.99, itemAmounts["1553261"], "Guac should have net amount of 9.99")
-	assert.Equal(t, 6.99, itemAmounts["5623"], "Broccoli should have original amount of 6.99")
+	assert.Equal(t, "5623", netted[1].ItemNumber)
+	assert.Equal(t, "BROCCOLI", netted[1].ItemDescription01)
+	assert.InDelta(t, 6.99, netted[1].Amount, 0.001, "Broccoli should have original amount of 6.99")
 
-	// Verify total matches
 	var total float64
-	for _, amount := range itemAmounts {
-		total += amount
+	for _, item := range netted {
+		total += item.Amount
 	}
-	assert.Equal(t, receipt.SubTotal, total, "Sum of net amounts should equal receipt subtotal")
+	assert.InDelta(t, 16.98, total, 0.001, "Sum of netted item amounts should equal 16.98")
 }
 
 func TestNetDiscounts(t *testing.T) {

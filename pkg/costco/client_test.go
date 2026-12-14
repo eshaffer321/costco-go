@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -393,84 +393,100 @@ func TestClientWithoutLogger(t *testing.T) {
 	cleanup := SetupTestConfig(t)
 	defer cleanup()
 
-	// Create server that returns auth token
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/oauth2/v2.0/token" {
-			resp := TokenResponse{
-				IDToken:               generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
-				TokenType:             "Bearer",
-				RefreshToken:          "test-refresh-token",
-				RefreshTokenExpiresIn: 7776000,
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(resp)
+		if r.URL.Path != "/graphql" {
+			http.NotFound(w, r)
 			return
 		}
-
-		if r.URL.Path == "/graphql" {
-			resp := map[string]interface{}{
-				"data": map[string]interface{}{
-					"getOnlineOrders": []map[string]interface{}{
-						{
-							"pageNumber":           1,
-							"pageSize":             10,
-							"totalNumberOfRecords": 0,
-							"bcOrders":             []interface{}{},
-						},
+		resp := map[string]interface{}{
+			"data": map[string]interface{}{
+				"getOnlineOrders": []map[string]interface{}{
+					{
+						"pageNumber":           1,
+						"pageSize":             10,
+						"totalNumberOfRecords": 0,
+						"bcOrders":             []interface{}{},
 					},
 				},
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(resp)
+			},
 		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
 	}))
 	defer server.Close()
 
-	// Capture stdout/stderr to ensure nothing is printed
-	oldStdout := os.Stdout
-	oldStderr := os.Stderr
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-	os.Stderr = w
-
-	// Create client without logger (nil logger)
-	config := Config{
-		Email:              "test@example.com",
-		WarehouseNumber:    "847",
-		TokenRefreshBuffer: 5 * time.Minute,
-		Logger:             nil, // Explicitly nil
+	captureDefaultSlog := func(fn func()) string {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		prevLogWriter := log.Writer()
+		prevLogFlags := log.Flags()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+			Level: slog.LevelDebug,
+		})))
+		func() {
+			defer func() {
+				slog.SetDefault(prev)
+				log.SetOutput(prevLogWriter)
+				log.SetFlags(prevLogFlags)
+			}()
+			fn()
+		}()
+		return buf.String()
 	}
 
-	client := NewClient(config)
-	client.httpClient = &http.Client{
-		Transport: &testTransport{
-			baseURL: server.URL,
-		},
-	}
-	client.token = &TokenResponse{
-		IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
-		RefreshToken: "test-refresh-token",
-	}
-	client.tokenExpiry = time.Now().Add(1 * time.Hour)
+	t.Run("NewClient with nil logger", func(t *testing.T) {
+		output := captureDefaultSlog(func() {
+			client := NewClient(Config{
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+				Logger:             nil,
+			})
+			client.httpClient = &http.Client{
+				Transport: &testTransport{
+					baseURL: server.URL,
+				},
+			}
+			client.token = &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+				RefreshToken: "test-refresh-token",
+			}
+			client.tokenExpiry = time.Now().Add(1 * time.Hour)
 
-	// Perform an operation that would normally log
-	_, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+			orders, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+			require.NoError(t, err, "Operation should succeed with nil logger")
+			require.NotNil(t, orders)
+		})
 
-	// Restore stdout/stderr
-	w.Close()
-	os.Stdout = oldStdout
-	os.Stderr = oldStderr
+		assert.Empty(t, output, "No log output should be sent to slog.Default() when Config.Logger is nil")
+	})
 
-	// Read captured output
-	var buf bytes.Buffer
-	buf.ReadFrom(r)
-	output := buf.String()
+	t.Run("zero-value client uses getLogger fallback silently", func(t *testing.T) {
+		output := captureDefaultSlog(func() {
+			client := &Client{
+				httpClient: &http.Client{
+					Transport: &testTransport{
+						baseURL: server.URL,
+					},
+				},
+				config: Config{
+					WarehouseNumber:    "847",
+					TokenRefreshBuffer: 5 * time.Minute,
+				},
+				token: &TokenResponse{
+					IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+					RefreshToken: "test-refresh-token",
+				},
+				tokenExpiry: time.Now().Add(1 * time.Hour),
+				logger:      nil,
+			}
 
-	// Verify no panics and successful operation
-	assert.NoError(t, err, "Operation should succeed with nil logger")
+			orders, err := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
+			require.NoError(t, err, "Operation should succeed with nil Client.logger")
+			require.NotNil(t, orders)
+		})
 
-	// Verify no output to stdout/stderr
-	assert.Empty(t, output, "No log output should be printed to stdout/stderr with nil logger")
+		assert.Empty(t, output, "No log output should be sent to slog.Default() when Client.logger is nil")
+	})
 }
 
 func TestClientLoggerWithJSON(t *testing.T) {
