@@ -18,7 +18,6 @@ func TestSaveAndLoadConfig(t *testing.T) {
 
 	// Test SaveConfig
 	config := &StoredConfig{
-		Email:           "test@example.com",
 		WarehouseNumber: "847",
 	}
 
@@ -35,7 +34,6 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	loadedConfig, err := LoadConfig()
 	require.NoError(t, err)
 	require.NotNil(t, loadedConfig)
-	assert.Equal(t, "test@example.com", loadedConfig.Email)
 	assert.Equal(t, "847", loadedConfig.WarehouseNumber)
 }
 
@@ -149,7 +147,6 @@ func TestGetConfigInfo(t *testing.T) {
 
 	// Create config file
 	config := &StoredConfig{
-		Email:           "test@example.com",
 		WarehouseNumber: "847",
 	}
 	err := SaveConfig(config)
@@ -232,4 +229,31 @@ func TestLoadTokens_InvalidJSON(t *testing.T) {
 	tokens, err := LoadTokens()
 	assert.Error(t, err)
 	assert.Nil(t, tokens)
+}
+
+func TestLoadConfig_LegacyEmailFieldIgnored(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", tempDir)
+
+	configPath := filepath.Join(tempDir, configFile)
+	legacyJSON := `{"email": "legacy@example.com", "warehouse_number": "123"}`
+	require.NoError(t, os.WriteFile(configPath, []byte(legacyJSON), 0600))
+
+	loadedConfig, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, loadedConfig)
+	assert.Equal(t, "123", loadedConfig.WarehouseNumber)
+}
+
+func TestSaveConfig_OmitsEmailField(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", tempDir)
+
+	err := SaveConfig(&StoredConfig{WarehouseNumber: "123"})
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(filepath.Join(tempDir, configFile))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), `"email"`)
+	assert.Contains(t, string(raw), `"warehouse_number": "123"`)
 }
