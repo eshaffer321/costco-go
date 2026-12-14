@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,7 +79,7 @@ func TestRefreshToken(t *testing.T) {
 		tokenExpiry: time.Now().Add(-1 * time.Hour),
 	}
 
-	err := client.refreshToken()
+	err := client.refreshToken(context.Background())
 	require.NoError(t, err)
 
 	assert.NotNil(t, client.token)
@@ -567,12 +568,12 @@ func TestRefreshTokenIfNeeded_LogsExpiringSoonAtDebugNotWarn(t *testing.T) {
 		tokenExpiry: time.Now().Add(2 * time.Minute),
 	}
 
-	require.NoError(t, client.refreshTokenIfNeeded())
+	require.NoError(t, client.refreshTokenIfNeeded(context.Background()))
 	assert.Empty(t, warnBuf.String(), "routine pre-expiry check must not emit WARN logs")
 
 	var debugBuf bytes.Buffer
 	client.logger = slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	require.NoError(t, client.refreshTokenIfNeeded())
+	require.NoError(t, client.refreshTokenIfNeeded(context.Background()))
 	assert.Contains(t, debugBuf.String(), "token expiring soon")
 }
 
@@ -886,7 +887,7 @@ func TestRefreshToken_UsesPolicyFromIDToken(t *testing.T) {
 				tokenExpiry: time.Now().Add(-1 * time.Hour),
 			}
 
-			err := client.refreshToken()
+			err := client.refreshToken(context.Background())
 			require.NoError(t, err)
 
 			assert.Equal(t, tc.expectedURL, capturedURL)
@@ -911,7 +912,7 @@ func TestRefreshToken_NoRefreshTokenReturnsError(t *testing.T) {
 		},
 	}
 
-	err := client.refreshToken()
+	err := client.refreshToken(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no refresh token available")
 	assert.False(t, called, "should not make HTTP request when refresh token is missing")
@@ -1254,7 +1255,7 @@ func TestAuthErrors_MissingTokensAndRefreshToken(t *testing.T) {
 		client := &Client{
 			token: &TokenResponse{IDToken: "only-id-token"},
 		}
-		err := client.refreshToken()
+		err := client.refreshToken(context.Background())
 		require.Error(t, err)
 		assert.True(t, errors.Is(err, ErrAuth))
 
@@ -1673,3 +1674,790 @@ func TestGetReceipts_PreservesErrAuthWithoutRetrying(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrentTokenRefresh_SingleRefreshRequest(t *testing.T) {
+	cleanup := SetupTestConfig(t)
+	defer cleanup()
+
+	const numCallers = 16
+	newIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+
+	var refreshCount atomic.Int32
+	var graphqlCount atomic.Int32
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var startOnce sync.Once
+
+	client := &Client{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+					refreshCount.Add(1)
+					startOnce.Do(func() { close(refreshStarted) })
+					<-releaseRefresh
+
+					respBytes, err := json.Marshal(TokenResponse{
+						IDToken:               newIDToken,
+						TokenType:             "Bearer",
+						RefreshToken:          "new-refresh-token",
+						RefreshTokenExpiresIn: 7776000,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(bytes.NewReader(respBytes)),
+					}, nil
+				}
+
+				graphqlCount.Add(1)
+				if req.Header.Get(HeaderAuthorization) != "Bearer "+newIDToken {
+					return nil, fmt.Errorf("unexpected authorization header: %q", req.Header.Get(HeaderAuthorization))
+				}
+				body := `{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+		config: Config{
+			Email:              "test@example.com",
+			WarehouseNumber:    "847",
+			TokenRefreshBuffer: 5 * time.Minute,
+		},
+		token: &TokenResponse{
+			IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+			RefreshToken: "old-refresh-token",
+		},
+		tokenExpiry: time.Now().Add(-1 * time.Hour),
+	}
+
+	startGate := make(chan struct{})
+	errs := make([]error, numCallers)
+	var wg sync.WaitGroup
+	for i := 0; i < numCallers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			_, errs[idx] = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		}(i)
+	}
+
+	close(startGate)
+	<-refreshStarted
+	require.Eventually(t, func() bool {
+		client.mu.RLock()
+		defer client.mu.RUnlock()
+		return client.refreshInFlight != nil && client.refreshInFlight.waiters == numCallers
+	}, 2*time.Second, time.Millisecond, "all concurrent callers should join the single in-flight refresh")
+	close(releaseRefresh)
+	wg.Wait()
+
+	for i, err := range errs {
+		assert.NoError(t, err, "caller %d failed", i)
+	}
+	assert.Equal(t, int32(1), refreshCount.Load(), "concurrent expired-token callers must trigger exactly one refresh request")
+	assert.Equal(t, int32(numCallers), graphqlCount.Load(), "all callers must execute their GraphQL request")
+}
+
+func TestConcurrentTokenRefresh_SharesErrorAndAllowsRetry(t *testing.T) {
+	cleanup := SetupTestConfig(t)
+	defer cleanup()
+
+	const numCallers = 8
+	newIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+
+	var refreshCount atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var startOnce sync.Once
+
+	client := &Client{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+					attempt := refreshCount.Add(1)
+					if attempt == 1 {
+						startOnce.Do(func() { close(firstStarted) })
+						<-releaseFirst
+						return &http.Response{
+							StatusCode: http.StatusBadRequest,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant","error_description":"token rejected"}`)),
+						}, nil
+					}
+					respBytes, err := json.Marshal(TokenResponse{
+						IDToken:               newIDToken,
+						TokenType:             "Bearer",
+						RefreshToken:          "recovered-refresh-token",
+						RefreshTokenExpiresIn: 7776000,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(bytes.NewReader(respBytes)),
+					}, nil
+				}
+
+				body := `{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+		config: Config{
+			Email:              "test@example.com",
+			WarehouseNumber:    "847",
+			TokenRefreshBuffer: 5 * time.Minute,
+		},
+		token: &TokenResponse{
+			IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+			RefreshToken: "old-refresh-token",
+		},
+		tokenExpiry: time.Now().Add(-1 * time.Hour),
+	}
+
+	errs := make([]error, numCallers)
+	var wg sync.WaitGroup
+	for i := 0; i < numCallers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		}(i)
+	}
+
+	<-firstStarted
+	require.Eventually(t, func() bool {
+		client.mu.RLock()
+		defer client.mu.RUnlock()
+		return client.refreshInFlight != nil && client.refreshInFlight.waiters == numCallers
+	}, 2*time.Second, time.Millisecond)
+	close(releaseFirst)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), refreshCount.Load(), "failed refresh wave must send only one refresh request")
+	for i, err := range errs {
+		require.Error(t, err, "caller %d should receive refresh error", i)
+		assert.ErrorIs(t, err, ErrAuth)
+	}
+
+	// A subsequent call after the failed wave must be able to retry and succeed.
+	receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+	require.NotNil(t, receipts)
+	assert.Equal(t, int32(2), refreshCount.Load())
+}
+
+func TestRefreshToken_ContextCancellation(t *testing.T) {
+	t.Run("mid-flight cancellation aborts refresh request", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		var debugBuf bytes.Buffer
+		refreshStarted := make(chan struct{})
+		refreshAborted := make(chan struct{})
+		var graphqlCount atomic.Int32
+
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						close(refreshStarted)
+						select {
+						case <-req.Context().Done():
+							close(refreshAborted)
+							return nil, req.Context().Err()
+						case <-time.After(2 * time.Second):
+							return nil, errors.New("refresh request was not cancelled by caller context")
+						}
+					}
+					graphqlCount.Add(1)
+					return nil, errors.New("unexpected GraphQL call")
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			logger: slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
+			errCh <- err
+		}()
+
+		<-refreshStarted
+		cancel()
+
+		select {
+		case err := <-errCh:
+			require.Error(t, err)
+			assert.ErrorIs(t, err, context.Canceled)
+		case <-time.After(1 * time.Second):
+			t.Fatal("timed out waiting for cancelled refresh to return")
+		}
+
+		select {
+		case <-refreshAborted:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timed out waiting for in-flight HTTP refresh request to observe cancellation")
+		}
+
+		// Reading debugBuf immediately after GetReceipts returns verifies no
+		// detached refresh goroutine still writes to the caller's logger (-race).
+		assert.Contains(t, debugBuf.String(), "refresh request failed")
+		assert.Equal(t, int32(0), graphqlCount.Load())
+	})
+
+	t.Run("pre-cancelled context does not send refresh request", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		var httpCount atomic.Int32
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					httpCount.Add(1)
+					return nil, errors.New("unexpected HTTP call")
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(0), httpCount.Load())
+	})
+
+	t.Run("context deadline exceeded aborts refresh request", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		var started atomic.Bool
+		refreshAborted := make(chan struct{})
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					started.Store(true)
+					select {
+					case <-req.Context().Done():
+						close(refreshAborted)
+						return nil, req.Context().Err()
+					case <-time.After(2 * time.Second):
+						return nil, errors.New("refresh request did not observe deadline")
+					}
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+
+		_, err := client.GetReceipts(ctx, "1/01/2025", "1/31/2025", "all", "all")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+		if started.Load() {
+			select {
+			case <-refreshAborted:
+			case <-time.After(1 * time.Second):
+				t.Fatal("timed out waiting for refresh request to observe cancellation")
+			}
+		}
+	})
+
+	t.Run("cancelling one waiter does not cancel refresh for active waiter", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		newIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+		var refreshCount atomic.Int32
+		refreshStarted := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						refreshCount.Add(1)
+						close(refreshStarted)
+						select {
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						case <-releaseRefresh:
+						}
+						respBytes, err := json.Marshal(TokenResponse{
+							IDToken:               newIDToken,
+							TokenType:             "Bearer",
+							RefreshToken:          "new-refresh-token",
+							RefreshTokenExpiresIn: 7776000,
+						})
+						if err != nil {
+							return nil, err
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(bytes.NewReader(respBytes)),
+						}, nil
+					}
+					body := `{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		errA := make(chan error, 1)
+		go func() {
+			_, err := client.GetReceipts(ctxA, "1/01/2025", "1/31/2025", "all", "all")
+			errA <- err
+		}()
+		<-refreshStarted
+
+		errB := make(chan error, 1)
+		go func() {
+			_, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+			errB <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			client.mu.RLock()
+			defer client.mu.RUnlock()
+			return client.refreshInFlight != nil && client.refreshInFlight.waiters == 2
+		}, 2*time.Second, time.Millisecond)
+
+		// Cancelling the initiating caller must unblock it immediately while keeping
+		// the shared refresh alive for caller B.
+		cancelA()
+		select {
+		case err := <-errA:
+			require.Error(t, err)
+			assert.ErrorIs(t, err, context.Canceled)
+		case <-time.After(1 * time.Second):
+			t.Fatal("cancelled waiter did not unblock promptly")
+		}
+
+		close(releaseRefresh)
+		select {
+		case err := <-errB:
+			require.NoError(t, err)
+		case <-time.After(1 * time.Second):
+			t.Fatal("active waiter did not complete")
+		}
+
+		assert.Equal(t, int32(1), refreshCount.Load())
+	})
+
+	t.Run("cancelling all waiters aborts refresh and allows subsequent caller to refresh", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		newIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+		var refreshCount atomic.Int32
+		firstStarted := make(chan struct{})
+		firstAborted := make(chan struct{})
+
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						attempt := refreshCount.Add(1)
+						if attempt == 1 {
+							close(firstStarted)
+							select {
+							case <-req.Context().Done():
+								close(firstAborted)
+								return nil, req.Context().Err()
+							case <-time.After(2 * time.Second):
+								return nil, errors.New("first refresh was not cancelled")
+							}
+						}
+						respBytes, err := json.Marshal(TokenResponse{
+							IDToken:               newIDToken,
+							TokenType:             "Bearer",
+							RefreshToken:          "fresh-refresh-token",
+							RefreshTokenExpiresIn: 7776000,
+						})
+						if err != nil {
+							return nil, err
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(bytes.NewReader(respBytes)),
+						}, nil
+					}
+					body := `{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		ctxB, cancelB := context.WithCancel(context.Background())
+		errA := make(chan error, 1)
+		errB := make(chan error, 1)
+
+		go func() {
+			_, err := client.GetReceipts(ctxA, "1/01/2025", "1/31/2025", "all", "all")
+			errA <- err
+		}()
+		<-firstStarted
+
+		go func() {
+			_, err := client.GetReceipts(ctxB, "1/01/2025", "1/31/2025", "all", "all")
+			errB <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			client.mu.RLock()
+			defer client.mu.RUnlock()
+			return client.refreshInFlight != nil && client.refreshInFlight.waiters == 2
+		}, 2*time.Second, time.Millisecond)
+
+		cancelA()
+		require.ErrorIs(t, <-errA, context.Canceled)
+
+		// Refresh must still be running until the last waiter cancels.
+		select {
+		case <-firstAborted:
+			t.Fatal("refresh should not abort while waiter B is still active")
+		default:
+		}
+
+		cancelB()
+		require.ErrorIs(t, <-errB, context.Canceled)
+
+		select {
+		case <-firstAborted:
+		case <-time.After(1 * time.Second):
+			t.Fatal("refresh did not abort after all waiters cancelled")
+		}
+
+		// Caller C immediately after must start a fresh refresh and succeed.
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.NoError(t, err)
+		require.NotNil(t, receipts)
+		assert.Equal(t, int32(2), refreshCount.Load())
+	})
+
+	t.Run("abandoned refresh cannot overwrite newer replacement token", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		staleIDToken := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+		freshIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+
+		staleBytes, err := json.Marshal(TokenResponse{
+			IDToken:               staleIDToken,
+			TokenType:             "Bearer",
+			RefreshToken:          "stale-refresh-token-A",
+			RefreshTokenExpiresIn: 7776000,
+		})
+		require.NoError(t, err)
+
+		freshBytes, err := json.Marshal(TokenResponse{
+			IDToken:               freshIDToken,
+			TokenType:             "Bearer",
+			RefreshToken:          "fresh-refresh-token-B",
+			RefreshTokenExpiresIn: 7776000,
+		})
+		require.NoError(t, err)
+
+		aDecoding := make(chan struct{})
+		resumeA := make(chan struct{})
+		var refreshCount atomic.Int32
+
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						attempt := refreshCount.Add(1)
+						if attempt == 1 {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body: &gatedReadCloser{
+									data:    staleBytes,
+									onStart: func() { close(aDecoding) },
+									release: resumeA,
+								},
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(bytes.NewReader(freshBytes)),
+						}, nil
+					}
+					body := `{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			},
+			config: Config{
+				Email:              "test@example.com",
+				WarehouseNumber:    "847",
+				TokenRefreshBuffer: 5 * time.Minute,
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		errA := make(chan error, 1)
+		go func() {
+			_, callErr := client.GetReceipts(ctxA, "1/01/2025", "1/31/2025", "all", "all")
+			errA <- callErr
+		}()
+
+		<-aDecoding
+		// Cancel caller A after refresh A received HTTP 200 and paused mid-decode.
+		cancelA()
+		require.Eventually(t, func() bool {
+			client.mu.RLock()
+			defer client.mu.RUnlock()
+			return client.refreshInFlight == nil
+		}, 2*time.Second, time.Millisecond, "abandoned refresh should clear refreshInFlight")
+
+		// Caller B starts refresh B and commits token B to memory and disk.
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.NoError(t, err)
+		require.NotNil(t, receipts)
+
+		// Now let refresh A finish decoding and attempt to commit; it must be rejected.
+		close(resumeA)
+		select {
+		case callErr := <-errA:
+			require.ErrorIs(t, callErr, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for caller A to exit")
+		}
+
+		client.mu.RLock()
+		gotIDToken := client.token.IDToken
+		gotRefreshToken := client.token.RefreshToken
+		client.mu.RUnlock()
+		assert.Equal(t, freshIDToken, gotIDToken, "abandoned refresh A must not overwrite B's ID token in memory")
+		assert.Equal(t, "fresh-refresh-token-B", gotRefreshToken, "abandoned refresh A must not overwrite B's refresh token in memory")
+
+		stored, err := LoadTokens()
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, freshIDToken, stored.IDToken, "abandoned refresh A must not overwrite B's ID token on disk")
+		assert.Equal(t, "fresh-refresh-token-B", stored.RefreshToken, "abandoned refresh A must not overwrite B's refresh token on disk")
+	})
+
+	t.Run("panic in refresh transport propagates to caller", func(t *testing.T) {
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					panic("boom transport")
+				}),
+			},
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		assert.PanicsWithValue(t, "boom transport", func() {
+			_, _ = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		})
+	})
+
+	t.Run("panic in refresh debug logger clears refreshInFlight for later callers", func(t *testing.T) {
+		cleanup := SetupTestConfig(t)
+		defer cleanup()
+
+		newIDToken := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+		var panicOnce atomic.Bool
+		panicOnce.Store(true)
+
+		client := &Client{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+						respBytes, err := json.Marshal(TokenResponse{
+							IDToken:               newIDToken,
+							TokenType:             "Bearer",
+							RefreshToken:          "recovered-refresh-token",
+							RefreshTokenExpiresIn: 7776000,
+						})
+						if err != nil {
+							return nil, err
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(bytes.NewReader(respBytes)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+					}, nil
+				}),
+			},
+			logger: slog.New(&panicOnMsgHandler{
+				targetMsg: "token refresh needed",
+				should:    &panicOnce,
+			}),
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		assert.PanicsWithValue(t, "boom logger", func() {
+			_, _ = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		})
+
+		// Subsequent caller must not deadlock on an orphaned refreshInFlight.
+		panicOnce.Store(false)
+		receipts, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+		require.NoError(t, err)
+		require.NotNil(t, receipts)
+	})
+
+	t.Run("nil context returns error without panic", func(t *testing.T) {
+		client := &Client{
+			token: &TokenResponse{
+				IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+				RefreshToken: "old-refresh-token",
+			},
+			tokenExpiry: time.Now().Add(-1 * time.Hour),
+		}
+
+		//nolint:staticcheck // intentionally verifying nil context handling
+		err := client.refreshTokenIfNeeded(nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "nil context")
+	})
+}
+
+type gatedReadCloser struct {
+	data    []byte
+	offset  int
+	onStart func()
+	once    sync.Once
+	release <-chan struct{}
+}
+
+func (g *gatedReadCloser) Read(p []byte) (int, error) {
+	g.once.Do(func() {
+		if g.onStart != nil {
+			g.onStart()
+		}
+		<-g.release
+	})
+	if g.offset >= len(g.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, g.data[g.offset:])
+	g.offset += n
+	return n, nil
+}
+
+func (g *gatedReadCloser) Close() error {
+	return nil
+}
+
+type panicOnMsgHandler struct {
+	targetMsg string
+	should    *atomic.Bool
+}
+
+func (h *panicOnMsgHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *panicOnMsgHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.targetMsg && h.should.Load() {
+		panic("boom logger")
+	}
+	return nil
+}
+
+func (h *panicOnMsgHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+
+func (h *panicOnMsgHandler) WithGroup(_ string) slog.Handler { return h }

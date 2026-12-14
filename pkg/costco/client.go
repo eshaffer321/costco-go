@@ -20,13 +20,25 @@ import (
 
 // Constants moved to constants.go for better organization
 
+type refreshCall struct {
+	done     chan struct{}
+	err      error
+	panicVal any
+	panicked bool
+	cancel   context.CancelFunc
+	waiters  int // protected by Client.mu
+}
+
 type Client struct {
-	httpClient  *http.Client
-	config      Config
-	token       *TokenResponse
-	tokenExpiry time.Time
-	mu          sync.RWMutex
-	logger      *slog.Logger
+	httpClient      *http.Client
+	config          Config
+	token           *TokenResponse
+	tokenExpiry     time.Time
+	tokenGen        uint64 // monotonic counter incremented on each committed token update; protected by mu
+	mu              sync.RWMutex
+	saveMu          sync.Mutex
+	refreshInFlight *refreshCall
+	logger          *slog.Logger
 }
 
 // getLogger returns the client's logger or a no-op logger if none is set
@@ -108,29 +120,112 @@ func (c *Client) calculateTokenExpiry(tokenString string) time.Time {
 	return time.Now().Add(50 * time.Minute)
 }
 
-func (c *Client) refreshTokenIfNeeded() error {
+func (c *Client) logExpiringSoon(tokenExpiry time.Time) {
+	timeUntilExpiry := time.Until(tokenExpiry)
+	if timeUntilExpiry > 0 && timeUntilExpiry < 5*time.Minute {
+		c.getLogger().Debug("token expiring soon", slog.Duration("time_until_expiry", timeUntilExpiry))
+	}
+}
+
+func (c *Client) refreshTokenIfNeeded(ctx context.Context) error {
 	c.mu.RLock()
 	needsRefresh := c.token == nil || time.Now().After(c.tokenExpiry)
-	hasRefreshToken := c.token != nil && c.token.RefreshToken != ""
 	tokenExpiry := c.tokenExpiry
 	c.mu.RUnlock()
 
 	if !needsRefresh {
-		// Check if token is expiring soon
-		timeUntilExpiry := time.Until(tokenExpiry)
-		if timeUntilExpiry > 0 && timeUntilExpiry < 5*time.Minute {
-			c.getLogger().Debug("token expiring soon", slog.Duration("time_until_expiry", timeUntilExpiry))
-		}
+		c.logExpiringSoon(tokenExpiry)
 		return nil
 	}
 
-	c.getLogger().Debug("token refresh needed", slog.Bool("has_refresh_token", hasRefreshToken))
-
-	if hasRefreshToken {
-		return c.refreshToken()
+	if ctx == nil {
+		return fmt.Errorf("creating refresh request: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("executing refresh request: %w", err)
 	}
 
-	return &AuthError{Description: "no valid tokens available"}
+	c.mu.Lock()
+	// Re-check under write lock in case another goroutine finished refreshing.
+	if c.token != nil && !time.Now().After(c.tokenExpiry) {
+		tokenExpiry = c.tokenExpiry
+		c.mu.Unlock()
+		c.logExpiringSoon(tokenExpiry)
+		return nil
+	}
+
+	hasRefreshToken := c.token != nil && c.token.RefreshToken != ""
+	if !hasRefreshToken {
+		c.mu.Unlock()
+		c.getLogger().Debug("token refresh needed", slog.Bool("has_refresh_token", false))
+		return &AuthError{Description: "no valid tokens available"}
+	}
+
+	call := c.refreshInFlight
+	startRefresh := false
+	var refreshCtx context.Context
+	if call == nil {
+		var cancel context.CancelFunc
+		refreshCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		call = &refreshCall{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		c.refreshInFlight = call
+		startRefresh = true
+	} else {
+		call.waiters++
+	}
+	c.mu.Unlock()
+
+	if startRefresh {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					call.panicVal = r
+					call.panicked = true
+				}
+				call.cancel()
+				c.mu.Lock()
+				if c.refreshInFlight == call {
+					c.refreshInFlight = nil
+				}
+				c.mu.Unlock()
+				close(call.done)
+			}()
+			c.getLogger().Debug("token refresh needed", slog.Bool("has_refresh_token", true))
+			call.err = c.refreshToken(refreshCtx)
+		}()
+	}
+
+	select {
+	case <-call.done:
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("executing refresh request: %w", err)
+		}
+		if call.panicked {
+			panic(call.panicVal)
+		}
+		return call.err
+	case <-ctx.Done():
+		c.mu.Lock()
+		call.waiters--
+		lastWaiter := call.waiters == 0
+		if lastWaiter {
+			if c.refreshInFlight == call {
+				c.refreshInFlight = nil
+			}
+			call.cancel()
+		}
+		c.mu.Unlock()
+		if lastWaiter {
+			// Wait for the aborted refresh goroutine to finish unwinding so no
+			// background logger or disk writes outlive the last caller.
+			<-call.done
+		}
+		return fmt.Errorf("executing refresh request: %w", ctx.Err())
+	}
 }
 
 const maxB2CPolicyLength = 140
@@ -170,11 +265,12 @@ func tokenEndpointForIDToken(idToken string) string {
 	return TokenEndpoint
 }
 
-func (c *Client) refreshToken() error {
+func (c *Client) refreshToken(ctx context.Context) error {
 	c.getLogger().Debug("refreshing token")
 
 	c.mu.RLock()
 	var refreshToken, idToken string
+	startGen := c.tokenGen
 	if c.token != nil {
 		refreshToken = c.token.RefreshToken
 		idToken = c.token.IDToken
@@ -199,7 +295,7 @@ func (c *Client) refreshToken() error {
 	data.Set("client-request-id", generateUUID())
 	data.Set("refresh_token", refreshToken)
 
-	req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(data.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBufferString(data.Encode()))
 	if err != nil {
 		c.getLogger().Debug("failed to create refresh request", slog.String("error", err.Error()))
 		return fmt.Errorf("creating refresh request: %w", err)
@@ -239,18 +335,37 @@ func (c *Client) refreshToken() error {
 		return fmt.Errorf("decoding refresh response: %w", err)
 	}
 
+	tokenExpiry := c.calculateTokenExpiry(tokenResp.IDToken)
+	return c.commitRefreshedToken(ctx, startGen, &tokenResp, tokenExpiry)
+}
+
+func (c *Client) commitRefreshedToken(ctx context.Context, startGen uint64, tokenResp *TokenResponse, tokenExpiry time.Time) error {
+	// Serialize memory+disk updates and fence against abandoned or superseded
+	// refreshes without holding c.mu across disk I/O.
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	c.mu.Lock()
-	c.token = &tokenResp
-	c.tokenExpiry = c.calculateTokenExpiry(tokenResp.IDToken)
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("executing refresh request: %w", err)
+	}
+	if c.tokenGen != startGen {
+		c.mu.Unlock()
+		return nil
+	}
+	c.token = tokenResp
+	c.tokenExpiry = tokenExpiry
+	c.tokenGen++
 	c.mu.Unlock()
 
-	c.getLogger().Info("token refreshed", slog.Time("token_expiry", c.tokenExpiry))
+	c.getLogger().Info("token refreshed", slog.Time("token_expiry", tokenExpiry))
 
 	// Save refreshed tokens to disk
 	storedTokens := &StoredTokens{
 		IDToken:               tokenResp.IDToken,
 		RefreshToken:          tokenResp.RefreshToken,
-		TokenExpiry:           c.tokenExpiry,
+		TokenExpiry:           tokenExpiry,
 		RefreshTokenExpiresAt: time.Now().Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second),
 	}
 	c.getLogger().Debug("saving refreshed tokens to disk")
@@ -264,7 +379,7 @@ func (c *Client) refreshToken() error {
 }
 
 func (c *Client) executeGraphQL(ctx context.Context, query string, variables map[string]interface{}, result interface{}) error {
-	if err := c.refreshTokenIfNeeded(); err != nil {
+	if err := c.refreshTokenIfNeeded(ctx); err != nil {
 		return err
 	}
 
@@ -286,6 +401,10 @@ func (c *Client) executeGraphQL(ctx context.Context, query string, variables map
 	}
 
 	c.mu.RLock()
+	if c.token == nil {
+		c.mu.RUnlock()
+		return &AuthError{Description: "no valid tokens available"}
+	}
 	token := c.token.IDToken
 	c.mu.RUnlock()
 
