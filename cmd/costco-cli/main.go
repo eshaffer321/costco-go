@@ -6,12 +6,22 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/costco-go/pkg/costco"
 )
+
+const (
+	dateLayout        = "2006-01-02"
+	receiptDateLayout = "1/02/2006"
+	separatorWidth    = 80
+)
+
+var separatorLine = strings.Repeat("=", separatorWidth)
 
 func main() {
 	var (
@@ -26,6 +36,21 @@ func main() {
 	)
 
 	flag.Parse()
+
+	var startSet, endSet bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "start":
+			startSet = true
+		case "end":
+			endSet = true
+		}
+	})
+
+	startTime, endTime, dateErr := parseDateRange(*startDate, startSet, *endDate, endSet, time.Now())
+	if dateErr != nil {
+		log.Fatal(dateErr)
+	}
 
 	// Handle setup and info commands first
 	if *command == "setup" {
@@ -69,14 +94,6 @@ func main() {
 		log.Fatal("No valid tokens found. Run 'costco-cli -cmd import-token' to import tokens from your browser")
 	}
 
-	// Default date range if not provided
-	if *startDate == "" {
-		*startDate = time.Now().AddDate(0, -3, 0).Format("2006-01-02")
-	}
-	if *endDate == "" {
-		*endDate = time.Now().Format("2006-01-02")
-	}
-
 	config := costco.Config{
 		Email:              storedConfig.Email,
 		WarehouseNumber:    storedConfig.WarehouseNumber,
@@ -88,9 +105,9 @@ func main() {
 
 	switch *command {
 	case "orders":
-		getOrders(ctx, client, *startDate, *endDate, *pageNumber, *pageSize, *outputJSON)
+		getOrders(ctx, client, startTime.Format(dateLayout), endTime.Format(dateLayout), *pageNumber, *pageSize, *outputJSON)
 	case "receipts":
-		getReceipts(ctx, client, *startDate, *endDate, *outputJSON)
+		getReceipts(ctx, client, startTime, endTime, *outputJSON)
 	case "receipt-detail":
 		if *barcode == "" {
 			log.Fatal("Barcode is required for receipt-detail command")
@@ -99,6 +116,29 @@ func main() {
 	default:
 		log.Fatalf("Unknown command: %s", *command)
 	}
+}
+
+func parseDateRange(startRaw string, startSet bool, endRaw string, endSet bool, now time.Time) (time.Time, time.Time, error) {
+	startTime, err := parseDateFlag("-start", startRaw, startSet, now.AddDate(0, -3, 0))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	endTime, err := parseDateFlag("-end", endRaw, endSet, now)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return startTime, endTime, nil
+}
+
+func parseDateFlag(flagName, value string, set bool, fallback time.Time) (time.Time, error) {
+	if !set {
+		return time.Date(fallback.Year(), fallback.Month(), fallback.Day(), 0, 0, 0, 0, time.UTC), nil
+	}
+	parsed, err := time.Parse(dateLayout, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid %s date %q (expected YYYY-MM-DD): %w", flagName, value, err)
+	}
+	return parsed, nil
 }
 
 func formatCommandError(action string, err error) string {
@@ -118,43 +158,45 @@ func getOrders(ctx context.Context, client *costco.Client, startDate, endDate st
 	if outputJSON {
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
-		if err := encoder.Encode(orders); err != nil {
+		if err = encoder.Encode(orders); err != nil {
 			log.Fatalf("Error encoding JSON: %v", err)
 		}
 		return
 	}
 
-	fmt.Printf("Online Orders (%s to %s)\n", startDate, endDate)
-	fmt.Printf("Page %d of %d total records\n", pageNumber, orders.TotalNumberOfRecords)
-	fmt.Println("=" + string(make([]byte, 80)))
+	printOrders(os.Stdout, orders, startDate, endDate, pageNumber)
+}
+
+func printOrders(w io.Writer, orders *costco.OnlineOrdersResponse, startDate, endDate string, pageNumber int) {
+	fmt.Fprintf(w, "Online Orders (%s to %s)\n", startDate, endDate)
+	fmt.Fprintf(w, "Page %d of %d total records\n", pageNumber, orders.TotalNumberOfRecords)
+	fmt.Fprintln(w, separatorLine)
 
 	for _, order := range orders.BCOrders {
-		fmt.Printf("\nOrder #%s\n", order.OrderNumber)
-		fmt.Printf("  Date: %s\n", order.OrderPlacedDate)
-		fmt.Printf("  Status: %s\n", order.Status)
-		fmt.Printf("  Total: $%.2f\n", order.OrderTotal)
-		fmt.Printf("  Warehouse: %s\n", order.WarehouseNumber)
+		fmt.Fprintf(w, "\nOrder #%s\n", order.OrderNumber)
+		fmt.Fprintf(w, "  Date: %s\n", order.OrderPlacedDate)
+		fmt.Fprintf(w, "  Status: %s\n", order.Status)
+		fmt.Fprintf(w, "  Total: $%.2f\n", order.OrderTotal)
+		fmt.Fprintf(w, "  Warehouse: %s\n", order.WarehouseNumber)
 
 		if len(order.OrderLineItems) > 0 {
-			fmt.Printf("  Items: %d\n", len(order.OrderLineItems))
+			fmt.Fprintf(w, "  Items: %d\n", len(order.OrderLineItems))
 			for i, item := range order.OrderLineItems {
 				if i < 3 {
-					fmt.Printf("    - %s (Status: %s)\n", item.ItemDescription, item.Status)
+					fmt.Fprintf(w, "    - %s (Status: %s)\n", item.ItemDescription, item.Status)
 				}
 			}
 			if len(order.OrderLineItems) > 3 {
-				fmt.Printf("    ... and %d more items\n", len(order.OrderLineItems)-3)
+				fmt.Fprintf(w, "    ... and %d more items\n", len(order.OrderLineItems)-3)
 			}
 		}
 	}
 }
 
-func getReceipts(ctx context.Context, client *costco.Client, startDate, endDate string, outputJSON bool) {
+func getReceipts(ctx context.Context, client *costco.Client, startTime, endTime time.Time, outputJSON bool) {
 	// Convert date format for receipts API (M/DD/YYYY)
-	startTime, _ := time.Parse("2006-01-02", startDate)
-	endTime, _ := time.Parse("2006-01-02", endDate)
-	startDateFormatted := fmt.Sprintf("%d/%02d/%d", startTime.Month(), startTime.Day(), startTime.Year())
-	endDateFormatted := fmt.Sprintf("%d/%02d/%d", endTime.Month(), endTime.Day(), endTime.Year())
+	startDateFormatted := startTime.Format(receiptDateLayout)
+	endDateFormatted := endTime.Format(receiptDateLayout)
 
 	receipts, err := client.GetReceipts(ctx, startDateFormatted, endDateFormatted, "all", "all")
 	if err != nil {
@@ -164,23 +206,27 @@ func getReceipts(ctx context.Context, client *costco.Client, startDate, endDate 
 	if outputJSON {
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
-		if err := encoder.Encode(receipts); err != nil {
+		if err = encoder.Encode(receipts); err != nil {
 			log.Fatalf("Error encoding JSON: %v", err)
 		}
 		return
 	}
 
-	fmt.Printf("Receipts (%s to %s)\n", startDate, endDate)
-	fmt.Printf("In-Warehouse: %d, Gas Station: %d, Car Wash: %d\n",
+	printReceipts(os.Stdout, receipts, startTime.Format(dateLayout), endTime.Format(dateLayout))
+}
+
+func printReceipts(w io.Writer, receipts *costco.ReceiptsWithCountsResponse, startDate, endDate string) {
+	fmt.Fprintf(w, "Receipts (%s to %s)\n", startDate, endDate)
+	fmt.Fprintf(w, "In-Warehouse: %d, Gas Station: %d, Car Wash: %d\n",
 		receipts.InWarehouse, receipts.GasStation, receipts.CarWash)
-	fmt.Println("=" + string(make([]byte, 80)))
+	fmt.Fprintln(w, separatorLine)
 
 	for _, receipt := range receipts.Receipts {
-		fmt.Printf("\n%s - %s\n", receipt.TransactionDateTime, receipt.ReceiptType)
-		fmt.Printf("  Warehouse: %s\n", receipt.WarehouseName)
-		fmt.Printf("  Barcode: %s\n", receipt.TransactionBarcode)
-		fmt.Printf("  Total: $%.2f\n", receipt.Total)
-		fmt.Printf("  Items: %d\n", receipt.TotalItemCount)
+		fmt.Fprintf(w, "\n%s - %s\n", receipt.TransactionDateTime, receipt.ReceiptType)
+		fmt.Fprintf(w, "  Warehouse: %s\n", receipt.WarehouseName)
+		fmt.Fprintf(w, "  Barcode: %s\n", receipt.TransactionBarcode)
+		fmt.Fprintf(w, "  Total: $%.2f\n", receipt.Total)
+		fmt.Fprintf(w, "  Items: %d\n", receipt.TotalItemCount)
 	}
 }
 
@@ -193,42 +239,46 @@ func getReceiptDetail(ctx context.Context, client *costco.Client, barcode string
 	if outputJSON {
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
-		if err := encoder.Encode(receipt); err != nil {
+		if err = encoder.Encode(receipt); err != nil {
 			log.Fatalf("Error encoding JSON: %v", err)
 		}
 		return
 	}
 
-	fmt.Printf("Receipt Detail\n")
-	fmt.Println("=" + string(make([]byte, 80)))
-	fmt.Printf("Date: %s\n", receipt.TransactionDateTime)
-	fmt.Printf("Warehouse: %s (#%d)\n", receipt.WarehouseName, receipt.WarehouseNumber)
-	fmt.Printf("Address: %s, %s, %s %s\n",
+	printReceiptDetail(os.Stdout, receipt)
+}
+
+func printReceiptDetail(w io.Writer, receipt *costco.Receipt) {
+	fmt.Fprintf(w, "Receipt Detail\n")
+	fmt.Fprintln(w, separatorLine)
+	fmt.Fprintf(w, "Date: %s\n", receipt.TransactionDateTime)
+	fmt.Fprintf(w, "Warehouse: %s (#%d)\n", receipt.WarehouseName, receipt.WarehouseNumber)
+	fmt.Fprintf(w, "Address: %s, %s, %s %s\n",
 		receipt.WarehouseAddress1, receipt.WarehouseCity,
 		receipt.WarehouseState, receipt.WarehousePostalCode)
-	fmt.Printf("Barcode: %s\n", receipt.TransactionBarcode)
-	fmt.Printf("Member: %s\n", receipt.MembershipNumber)
-	fmt.Println()
+	fmt.Fprintf(w, "Barcode: %s\n", receipt.TransactionBarcode)
+	fmt.Fprintf(w, "Member: %s\n", receipt.MembershipNumber)
+	fmt.Fprintln(w)
 
-	fmt.Println("Items:")
+	fmt.Fprintln(w, "Items:")
 	for _, item := range receipt.ItemArray {
-		fmt.Printf("  %s - %s %s\n", item.ItemNumber, item.ItemDescription01, item.ItemDescription02)
+		fmt.Fprintf(w, "  %s - %s %s\n", item.ItemNumber, item.ItemDescription01, item.ItemDescription02)
 		if item.Unit > 1 {
-			fmt.Printf("    Qty: %d @ $%.2f = $%.2f\n", item.Unit, item.ItemUnitPriceAmount, item.Amount)
+			fmt.Fprintf(w, "    Qty: %d @ $%.2f = $%.2f\n", item.Unit, item.ItemUnitPriceAmount, item.Amount)
 		} else {
-			fmt.Printf("    $%.2f\n", item.Amount)
+			fmt.Fprintf(w, "    $%.2f\n", item.Amount)
 		}
 	}
 
-	fmt.Println()
-	fmt.Printf("Subtotal: $%.2f\n", receipt.SubTotal)
-	fmt.Printf("Tax: $%.2f\n", receipt.Taxes)
-	fmt.Printf("Total: $%.2f\n", receipt.Total)
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "Subtotal: $%.2f\n", receipt.SubTotal)
+	fmt.Fprintf(w, "Tax: $%.2f\n", receipt.Taxes)
+	fmt.Fprintf(w, "Total: $%.2f\n", receipt.Total)
 
 	if len(receipt.TenderArray) > 0 {
-		fmt.Println("\nPayment:")
+		fmt.Fprintln(w, "\nPayment:")
 		for _, tender := range receipt.TenderArray {
-			fmt.Printf("  %s (%s): $%.2f\n",
+			fmt.Fprintf(w, "  %s (%s): $%.2f\n",
 				tender.TenderDescription, tender.DisplayAccountNumber, tender.AmountTender)
 		}
 	}

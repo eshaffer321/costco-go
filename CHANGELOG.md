@@ -5,10 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.1] - 2026-12-13
+## [0.4.3] - 2026-12-13
 
 ### Fixed
 - **Thread-safe & context-aware token refresh**: Deduplicated concurrent expired-token refreshes in `pkg/costco/client.go` with an in-flight singleflight coordinator (`refreshCall`) so concurrent callers trigger a single HTTP refresh request and share the result, eliminated the unlocked read data race on `c.tokenExpiry` during refresh logging and persistence, serialized memory/disk token updates with `saveMu`, and propagated caller context into refresh requests via `http.NewRequestWithContext` with reference-counted waiter cancellation.
+
+[0.4.3]: https://github.com/eshaffer321/costco-go/compare/v0.4.2...v0.4.3
+
+## [0.4.2] - 2026-12-13
+
+### Fixed
+- **CLI Separator Lines & Date Flag Validation**: Replaced `"=" + string(make([]byte, 80))` (which printed 80 NUL bytes) in `cmd/costco-cli` orders, receipts, and receipt-detail output with `strings.Repeat("=", 80)`. Added strict `YYYY-MM-DD` validation for `-start` and `-end` flags before config/token checks so malformed or explicitly empty dates (e.g. `2025-1-5`, `-start=`) fail fast and exit non-zero with an error naming the offending flag instead of silently defaulting to the zero time (`1/01/1`).
+
+[0.4.2]: https://github.com/eshaffer321/costco-go/compare/v0.4.1...v0.4.2
+
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- **Deterministic `NetDiscounts` candidate matching**: Replaced Go map iteration over `byDesc` in the substring and word-overlap fallback steps of `NetDiscounts` (`pkg/costco/receipts.go`) with a receipt-ordered slice scan (`nettedDescs`), and preserved the first receipt-order occurrence in `byNumber`/`byDesc` for duplicate items, so ambiguous discounts and word-overlap ties deterministically apply to the first matching item in receipt order.
 
 [0.4.1]: https://github.com/eshaffer321/costco-go/compare/v0.4.0...v0.4.1
 
