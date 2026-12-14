@@ -53,7 +53,7 @@ func TestFormatCommandError(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatCommandError(tc.action, tc.err)
+			got := formatCommandError(tc.action, tc.err, cliTarget{})
 			assert.Contains(t, got, "Error "+tc.action+": ")
 			assert.Contains(t, got, tc.err.Error())
 			if tc.wantHint {
@@ -64,6 +64,16 @@ func TestFormatCommandError(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("auth error hint preserves -account flag", func(t *testing.T) {
+		got := formatCommandError("getting orders", costco.ErrAuth, cliTarget{account: "spouse"})
+		assert.Contains(t, got, "costco-cli -account spouse -cmd import-token")
+	})
+
+	t.Run("auth error hint preserves -config-dir flag", func(t *testing.T) {
+		got := formatCommandError("getting orders", costco.ErrAuth, cliTarget{customDir: "/tmp/my costco"})
+		assert.Contains(t, got, `costco-cli -config-dir "/tmp/my costco" -cmd import-token`)
+	})
 }
 
 func TestFormatCommandError_RealClientAuthError(t *testing.T) {
@@ -75,15 +85,15 @@ func TestFormatCommandError_RealClientAuthError(t *testing.T) {
 
 	_, ordersErr := client.GetOnlineOrders(context.Background(), "2025-01-01", "2025-01-31", 1, 10)
 	require.Error(t, ordersErr)
-	assert.Contains(t, formatCommandError("getting orders", ordersErr), "costco-cli -cmd import-token")
+	assert.Contains(t, formatCommandError("getting orders", ordersErr, cliTarget{}), "costco-cli -cmd import-token")
 
 	_, receiptsErr := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
 	require.Error(t, receiptsErr)
-	assert.Contains(t, formatCommandError("getting receipts", receiptsErr), "costco-cli -cmd import-token")
+	assert.Contains(t, formatCommandError("getting receipts", receiptsErr, cliTarget{}), "costco-cli -cmd import-token")
 
 	_, detailErr := client.GetReceiptDetail(context.Background(), "12345", "warehouse")
 	require.Error(t, detailErr)
-	assert.Contains(t, formatCommandError("getting receipt detail", detailErr), "costco-cli -cmd import-token")
+	assert.Contains(t, formatCommandError("getting receipt detail", detailErr, cliTarget{}), "costco-cli -cmd import-token")
 }
 
 func TestPrintOrders_SeparatorHasNoNulBytes(t *testing.T) {
@@ -354,4 +364,215 @@ func TestCLI_InvalidDateFlagsExitNonZero(t *testing.T) {
 			assert.Contains(t, string(out), tc.wantFlag)
 		})
 	}
+}
+
+func TestResolveCLIConfigDir(t *testing.T) {
+	baseDir := filepath.Join(t.TempDir(), ".costco")
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", baseDir)
+
+	t.Run("default resolves to base config dir", func(t *testing.T) {
+		target, err := resolveCLIConfigDir("", false, "", false)
+		require.NoError(t, err)
+		assert.Equal(t, baseDir, target.configDir)
+		assert.Empty(t, target.account)
+		assert.Empty(t, target.customDir)
+		assert.Equal(t, "costco-cli -cmd import-token", target.commandHint("import-token"))
+	})
+
+	t.Run("valid named account resolves under accounts subdir", func(t *testing.T) {
+		for _, acct := range []string{"spouse", "Primary_Member-2", "acct01"} {
+			target, err := resolveCLIConfigDir(acct, true, "", false)
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(baseDir, "accounts", acct), target.configDir)
+			assert.Equal(t, acct, target.account)
+			assert.Equal(t, fmt.Sprintf("costco-cli -account %s -cmd setup", acct), target.commandHint("setup"))
+		}
+	})
+
+	t.Run("invalid account names are rejected", func(t *testing.T) {
+		invalid := []string{
+			"",
+			"   ",
+			"../evil",
+			"..",
+			".",
+			"a/b",
+			`a\b`,
+			"a.b",
+			"my account",
+			" spouse",
+			"spouse ",
+			"spouse\x00evil",
+		}
+		for _, acct := range invalid {
+			_, err := resolveCLIConfigDir(acct, true, "", false)
+			require.Error(t, err, "expected error for account %q", acct)
+			assert.Contains(t, err.Error(), "-account")
+		}
+	})
+
+	t.Run("explicit config-dir resolves cleaned path", func(t *testing.T) {
+		rawDir := filepath.Join(t.TempDir(), "custom", "..", "acct-dir")
+		target, err := resolveCLIConfigDir("", false, " "+rawDir+" ", true)
+		require.NoError(t, err)
+		wantDir := filepath.Clean(rawDir)
+		assert.Equal(t, wantDir, target.configDir)
+		assert.Equal(t, wantDir, target.customDir)
+		assert.Equal(t, fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", wantDir), target.commandHint("import-token"))
+	})
+
+	t.Run("empty or whitespace config-dir is rejected", func(t *testing.T) {
+		for _, dir := range []string{"", "   "} {
+			_, err := resolveCLIConfigDir("", false, dir, true)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "-config-dir")
+		}
+	})
+
+	t.Run("specifying both -account and -config-dir is rejected", func(t *testing.T) {
+		_, err := resolveCLIConfigDir("spouse", true, "/tmp/custom", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "-account")
+		assert.Contains(t, err.Error(), "-config-dir")
+
+		_, err = resolveCLIConfigDir("", true, "", true)
+		require.Error(t, err)
+	})
+}
+
+func TestCLI_AccountAndConfigDir(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "costco-cli")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	buildOut, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "go build failed: %s", string(buildOut))
+
+	baseDir := filepath.Join(t.TempDir(), ".costco")
+	env := append(os.Environ(), "COSTCO_TEST_CONFIG_PATH="+baseDir)
+
+	t.Run("rejects path traversal and invalid flag combinations", func(t *testing.T) {
+		badArgs := [][]string{
+			{"-account", "../evil", "-cmd", "import-token"},
+			{"-account", "a/b", "-cmd", "info"},
+			{"-account=", "-cmd", "info"},
+			{"-config-dir=", "-cmd", "info"},
+			{"-account", "spouse", "-config-dir", filepath.Join(t.TempDir(), "other"), "-cmd", "info"},
+		}
+		for _, args := range badArgs {
+			cmd := exec.Command(binPath, args...)
+			cmd.Env = env
+			out, runErr := cmd.CombinedOutput()
+			require.Error(t, runErr, "expected non-zero exit for args %v, output: %s", args, string(out))
+		}
+
+		// Ensure path traversal attempt created nothing outside baseDir
+		_, statErr := os.Stat(filepath.Join(filepath.Dir(baseDir), "evil"))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
+	t.Run("setup, import-token, and info operate on named account and print actual path", func(t *testing.T) {
+		accountDir := filepath.Join(baseDir, "accounts", "spouse")
+
+		// 1. Setup
+		setupCmd := exec.Command(binPath, "-account", "spouse", "-cmd", "setup")
+		setupCmd.Env = env
+		setupCmd.Stdin = strings.NewReader("555\n")
+		setupOut, err := setupCmd.CombinedOutput()
+		require.NoError(t, err, "setup failed: %s", string(setupOut))
+		assert.Contains(t, string(setupOut), accountDir)
+		assert.Contains(t, string(setupOut), filepath.Join(accountDir, "config.json"))
+		assert.Contains(t, string(setupOut), "costco-cli -account spouse -cmd import-token")
+		assert.NotContains(t, string(setupOut), "~/.costco/")
+
+		// Default config must remain absent
+		_, statErr := os.Stat(filepath.Join(baseDir, "config.json"))
+		assert.True(t, os.IsNotExist(statErr))
+
+		// 2. Import token from file
+		tokenFile := filepath.Join(t.TempDir(), "token.json")
+		exp := time.Now().Add(1 * time.Hour).Unix()
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenJSON(t, exp)), 0600))
+
+		importCmd := exec.Command(binPath, "-account", "spouse", "-cmd", "import-token", "-token-file", tokenFile)
+		importCmd.Env = env
+		importOut, err := importCmd.CombinedOutput()
+		require.NoError(t, err, "import-token failed: %s", string(importOut))
+		assert.Contains(t, string(importOut), filepath.Join(accountDir, "tokens.json"))
+		assert.NotContains(t, string(importOut), "~/.costco/")
+
+		// Default tokens must remain absent
+		_, statErr = os.Stat(filepath.Join(baseDir, "tokens.json"))
+		assert.True(t, os.IsNotExist(statErr))
+
+		// 3. Info
+		infoCmd := exec.Command(binPath, "-account", "spouse", "-cmd", "info")
+		infoCmd.Env = env
+		infoOut, err := infoCmd.CombinedOutput()
+		require.NoError(t, err, "info failed: %s", string(infoOut))
+		assert.Contains(t, string(infoOut), "Config directory: "+accountDir)
+		assert.Contains(t, string(infoOut), filepath.Join(accountDir, "config.json")+" (exists)")
+		assert.Contains(t, string(infoOut), filepath.Join(accountDir, "tokens.json")+" (exists)")
+		assert.Contains(t, string(infoOut), "Token valid until:")
+	})
+
+	t.Run("custom -config-dir isolates setup, import-token, and info", func(t *testing.T) {
+		customDir := filepath.Join(t.TempDir(), "custom-costco")
+
+		setupCmd := exec.Command(binPath, "-config-dir", customDir, "-cmd", "setup")
+		setupCmd.Env = env
+		setupCmd.Stdin = strings.NewReader("777\n")
+		setupOut, err := setupCmd.CombinedOutput()
+		require.NoError(t, err, "setup failed: %s", string(setupOut))
+		assert.Contains(t, string(setupOut), filepath.Join(customDir, "config.json"))
+		assert.Contains(t, string(setupOut), fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", customDir))
+
+		tokenFile := filepath.Join(t.TempDir(), "token.json")
+		exp := time.Now().Add(1 * time.Hour).Unix()
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenJSON(t, exp)), 0600))
+
+		importCmd := exec.Command(binPath, "-config-dir", customDir, "-cmd", "import-token", "-token-file", tokenFile)
+		importCmd.Env = env
+		importOut, err := importCmd.CombinedOutput()
+		require.NoError(t, err, "import-token failed: %s", string(importOut))
+		assert.Contains(t, string(importOut), filepath.Join(customDir, "tokens.json"))
+
+		infoCmd := exec.Command(binPath, "-config-dir", customDir, "-cmd", "info")
+		infoCmd.Env = env
+		infoOut, err := infoCmd.CombinedOutput()
+		require.NoError(t, err, "info failed: %s", string(infoOut))
+		assert.Contains(t, string(infoOut), "Config directory: "+customDir)
+		assert.Contains(t, string(infoOut), "config.json (exists)")
+		assert.Contains(t, string(infoOut), "tokens.json (exists)")
+	})
+
+	t.Run("API commands do not fall back to default dir for unconfigured named account", func(t *testing.T) {
+		// Seed default baseDir with valid config and tokens.
+		require.NoError(t, costco.SaveConfigToDir(baseDir, &costco.StoredConfig{WarehouseNumber: "847"}))
+		require.NoError(t, costco.SaveTokensToDir(baseDir, &costco.StoredTokens{
+			IDToken:               buildImportTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+			RefreshToken:          "default-refresh",
+			TokenExpiry:           time.Now().Add(1 * time.Hour),
+			RefreshTokenExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+		}))
+
+		// Unconfigured named account must fail asking for setup of that account.
+		ordersCmd := exec.Command(binPath, "-account", "unconfigured", "-cmd", "orders")
+		ordersCmd.Env = env
+		ordersOut, err := ordersCmd.CombinedOutput()
+		require.Error(t, err)
+		assert.Contains(t, string(ordersOut), "costco-cli -account unconfigured -cmd setup")
+
+		// Named account with config but no tokens must fail asking for import-token of that account.
+		otherDir := filepath.Join(baseDir, "accounts", "notokens")
+		require.NoError(t, costco.SaveConfigToDir(otherDir, &costco.StoredConfig{WarehouseNumber: "847"}))
+
+		ordersCmd2 := exec.Command(binPath, "-account", "notokens", "-cmd", "orders")
+		ordersCmd2.Env = env
+		ordersOut2, err := ordersCmd2.CombinedOutput()
+		require.Error(t, err)
+		assert.Contains(t, string(ordersOut2), "costco-cli -account notokens -cmd import-token")
+	})
 }
