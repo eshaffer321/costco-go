@@ -34,6 +34,7 @@ type Client struct {
 	httpClient      *http.Client
 	config          Config
 	configDir       string
+	configDirErr    error
 	token           *TokenResponse
 	tokenExpiry     time.Time
 	tokenGen        uint64 // monotonic counter incremented on each committed token update; protected by mu
@@ -79,12 +80,21 @@ func NewClient(config Config) *Client {
 	}
 
 	config.ConfigDir = strings.TrimSpace(config.ConfigDir)
-	resolvedConfigDir := ""
+	var resolvedConfigDir string
+	var configDirErr error
 	if config.ConfigDir != "" {
-		resolvedConfigDir = filepath.Clean(config.ConfigDir)
-		config.ConfigDir = resolvedConfigDir
-	} else if defaultDir, err := getConfigPath(); err == nil {
-		resolvedConfigDir = defaultDir
+		if absDir, err := filepath.Abs(config.ConfigDir); err != nil {
+			configDirErr = fmt.Errorf("resolving config directory %q: %w", config.ConfigDir, err)
+		} else {
+			resolvedConfigDir = absDir
+			config.ConfigDir = absDir
+		}
+	} else if defaultDir, err := getConfigPath(); err != nil {
+		configDirErr = err
+	} else if absDir, err := filepath.Abs(defaultDir); err != nil {
+		configDirErr = fmt.Errorf("resolving default config directory %q: %w", defaultDir, err)
+	} else {
+		resolvedConfigDir = absDir
 	}
 
 	if config.TokenRefreshBuffer == 0 {
@@ -103,13 +113,14 @@ func NewClient(config Config) *Client {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		config:    config,
-		configDir: resolvedConfigDir,
-		logger:    logger,
+		config:       config,
+		configDir:    resolvedConfigDir,
+		configDirErr: configDirErr,
+		logger:       logger,
 	}
 
 	// Try to load existing tokens from the resolved config directory
-	if resolvedConfigDir != "" {
+	if configDirErr == nil && resolvedConfigDir != "" {
 		if tokens, err := LoadTokensFromDir(resolvedConfigDir); err == nil && tokens != nil {
 			client.token = &TokenResponse{
 				IDToken:      tokens.IDToken,
@@ -124,13 +135,20 @@ func NewClient(config Config) *Client {
 }
 
 func (c *Client) resolveConfigDir() (string, error) {
+	if c.configDirErr != nil {
+		return "", c.configDirErr
+	}
 	if c.configDir != "" {
 		return c.configDir, nil
 	}
 	if dir := strings.TrimSpace(c.config.ConfigDir); dir != "" {
-		return filepath.Clean(dir), nil
+		return filepath.Abs(dir)
 	}
-	return getConfigPath()
+	defaultDir, err := getConfigPath()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(defaultDir)
 }
 
 func (c *Client) calculateTokenExpiry(tokenString string) time.Time {

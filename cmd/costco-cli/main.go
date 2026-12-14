@@ -11,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
+	"runtime"
 	"strings"
 	"time"
 
@@ -27,6 +27,8 @@ const (
 var (
 	separatorLine    = strings.Repeat("=", separatorWidth)
 	validAccountName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	safePOSIXArg     = regexp.MustCompile(`^[a-zA-Z0-9_./:@+-]+$`)
+	safeWindowsArg   = regexp.MustCompile(`^[a-zA-Z0-9_./:\\@+-]+$`)
 )
 
 type cliTarget struct {
@@ -35,16 +37,55 @@ type cliTarget struct {
 	customDir string
 }
 
+func quoteCLIArg(arg string) string {
+	return quoteCLIArgForOS(arg, runtime.GOOS)
+}
+
+func quoteCLIArgForOS(arg, goos string) string {
+	if goos == "windows" {
+		if safeWindowsArg.MatchString(arg) {
+			return arg
+		}
+		var b strings.Builder
+		b.WriteByte('"')
+		backslashes := 0
+		for i := 0; i < len(arg); i++ {
+			switch arg[i] {
+			case '\\':
+				backslashes++
+			case '"':
+				for range backslashes*2 + 1 {
+					b.WriteByte('\\')
+				}
+				b.WriteByte('"')
+				backslashes = 0
+			default:
+				for range backslashes {
+					b.WriteByte('\\')
+				}
+				backslashes = 0
+				b.WriteByte(arg[i])
+			}
+		}
+		for range backslashes * 2 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte('"')
+		return b.String()
+	}
+
+	if safePOSIXArg.MatchString(arg) {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
 func (t cliTarget) commandHint(cmd string) string {
 	switch {
 	case t.account != "":
 		return fmt.Sprintf("costco-cli -account %s -cmd %s", t.account, cmd)
 	case t.customDir != "":
-		dir := t.customDir
-		if strings.ContainsAny(dir, " \t'\"\\") {
-			dir = strconv.Quote(dir)
-		}
-		return fmt.Sprintf("costco-cli -config-dir %s -cmd %s", dir, cmd)
+		return fmt.Sprintf("costco-cli -config-dir %s -cmd %s", quoteCLIArg(t.customDir), cmd)
 	default:
 		return fmt.Sprintf("costco-cli -cmd %s", cmd)
 	}

@@ -259,24 +259,28 @@ func TestSaveConfig_OmitsEmailField(t *testing.T) {
 }
 
 func TestDefaultConfigDir(t *testing.T) {
-	t.Run("respects COSTCO_TEST_CONFIG_PATH", func(t *testing.T) {
+	t.Run("respects and cleans padded COSTCO_TEST_CONFIG_PATH", func(t *testing.T) {
 		tempDir := t.TempDir()
-		t.Setenv("COSTCO_TEST_CONFIG_PATH", tempDir)
+		raw := "  " + filepath.Join(tempDir, "sub", "..", "cfg") + "  "
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", raw)
 
 		dir, err := DefaultConfigDir()
 		require.NoError(t, err)
-		assert.Equal(t, tempDir, dir)
+		assert.Equal(t, filepath.Join(tempDir, "cfg"), dir)
 	})
 
-	t.Run("falls back to HOME/.costco when env var is empty", func(t *testing.T) {
-		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
-
-		dir, err := DefaultConfigDir()
-		require.NoError(t, err)
-
+	t.Run("falls back to HOME/.costco when env var is empty or whitespace-only", func(t *testing.T) {
 		home, err := os.UserHomeDir()
 		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(home, configDir), dir)
+		want := filepath.Join(home, configDir)
+
+		for _, envVal := range []string{"", "   \t\n "} {
+			t.Setenv("COSTCO_TEST_CONFIG_PATH", envVal)
+
+			dir, getErr := DefaultConfigDir()
+			require.NoError(t, getErr)
+			assert.Equal(t, want, dir)
+		}
 	})
 }
 

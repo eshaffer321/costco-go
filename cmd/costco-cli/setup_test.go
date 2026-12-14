@@ -22,6 +22,12 @@ func (e errReader) Read(_ []byte) (int, error) {
 	return 0, e.err
 }
 
+func assertNoEmailPrompt(t *testing.T, output, dir string) {
+	t.Helper()
+	// Strip the temp directory path (which may embed a subtest name containing "email" on Go 1.24).
+	assert.NotContains(t, strings.ToLower(strings.ReplaceAll(output, dir, "")), "email")
+}
+
 func TestSetupCredentialsWithIO(t *testing.T) {
 	t.Run("fresh setup defaults to DefaultWarehouse without prompting for email", func(t *testing.T) {
 		dir := withTempConfig(t)
@@ -31,7 +37,7 @@ func TestSetupCredentialsWithIO(t *testing.T) {
 		require.NoError(t, err)
 
 		output := out.String()
-		assert.NotContains(t, strings.ToLower(output), "email")
+		assertNoEmailPrompt(t, output, dir)
 		assert.Contains(t, output, "Warehouse Number ["+costco.DefaultWarehouse+"]: ")
 		assert.Contains(t, output, dir)
 		assert.Contains(t, output, filepath.Join(dir, "config.json"))
@@ -83,6 +89,16 @@ func TestSetupCredentialsWithIO(t *testing.T) {
 		assert.Nil(t, defaultCfg)
 	})
 
+	t.Run("custom config-dir setup quotes shell metacharacters in import hint", func(t *testing.T) {
+		customDir := filepath.Join(t.TempDir(), "costco$USER")
+
+		var out bytes.Buffer
+		err := setupCredentialsWithIO(cliTarget{configDir: customDir, customDir: customDir}, strings.NewReader("123\n"), &out)
+		require.NoError(t, err)
+
+		assert.Contains(t, out.String(), "costco-cli -config-dir "+quoteCLIArg(customDir)+" -cmd import-token")
+	})
+
 	t.Run("existing config preserves warehouse number on empty input", func(t *testing.T) {
 		dir := withTempConfig(t)
 		require.NoError(t, costco.SaveConfigToDir(dir, &costco.StoredConfig{WarehouseNumber: "555"}))
@@ -92,7 +108,7 @@ func TestSetupCredentialsWithIO(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Contains(t, out.String(), "Warehouse Number [555]: ")
-		assert.NotContains(t, strings.ToLower(out.String()), "email")
+		assertNoEmailPrompt(t, out.String(), dir)
 
 		saved, err := costco.LoadConfigFromDir(dir)
 		require.NoError(t, err)
@@ -112,8 +128,7 @@ func TestSetupCredentialsWithIO(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Contains(t, out.String(), "Warehouse Number [321]: ")
-		// Strip the temp directory path (which contains the subtest name) before checking for email prompts.
-		assert.NotContains(t, strings.ToLower(strings.ReplaceAll(out.String(), dir, "")), "email")
+		assertNoEmailPrompt(t, out.String(), dir)
 
 		saved, err := costco.LoadConfigFromDir(dir)
 		require.NoError(t, err)

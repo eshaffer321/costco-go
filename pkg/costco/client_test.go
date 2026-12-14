@@ -2874,5 +2874,92 @@ func TestClient_ResolveConfigDirFallbackForStructLiteral(t *testing.T) {
 	c := &Client{config: Config{ConfigDir: " " + customDir + " "}}
 	got, err := c.resolveConfigDir()
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Clean(customDir), got)
+	want, err := filepath.Abs(customDir)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
+func TestClient_RelativeConfigDirPinnedAcrossChdir(t *testing.T) {
+	workA := t.TempDir()
+	workB := t.TempDir()
+	accountA := filepath.Join(workA, "account")
+	accountB := filepath.Join(workB, "account")
+
+	// Seed expired token in workA/account and construct client with relative ConfigDir while in workA.
+	require.NoError(t, SaveTokensToDir(accountA, &StoredTokens{
+		IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+		RefreshToken: "old-relative-refresh",
+		TokenExpiry:  time.Now().Add(-1 * time.Hour),
+	}))
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workA))
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	client := NewClient(Config{ConfigDir: "account"})
+	cwdA, err := os.Getwd()
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(cwdA, "account"), client.configDir)
+	require.NotNil(t, client.token)
+	assert.Equal(t, "old-relative-refresh", client.token.RefreshToken)
+
+	// Switch working directory to workB before token refresh.
+	require.NoError(t, os.Chdir(workB))
+
+	newID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+				respBytes, marshalErr := json.Marshal(TokenResponse{
+					IDToken:               newID,
+					TokenType:             "Bearer",
+					RefreshToken:          "new-relative-refresh",
+					RefreshTokenExpiresIn: 7776000,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+			}, nil
+		}),
+	}
+
+	_, err = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+
+	// Refreshed token must be saved in workA/account, never redirected to workB/account.
+	storedA, err := LoadTokensFromDir(accountA)
+	require.NoError(t, err)
+	require.NotNil(t, storedA)
+	assert.Equal(t, newID, storedA.IDToken)
+	assert.Equal(t, "new-relative-refresh", storedA.RefreshToken)
+
+	storedB, err := LoadTokensFromDir(accountB)
+	require.NoError(t, err)
+	assert.Nil(t, storedB)
+}
+
+func TestClient_ConfigDirErrDoesNotFallBackToDefault(t *testing.T) {
+	defaultDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+
+	c := &Client{
+		config:       Config{ConfigDir: "relative-dir"},
+		configDirErr: errors.New("getwd failed"),
+	}
+	dir, err := c.resolveConfigDir()
+	assert.ErrorContains(t, err, "getwd failed")
+	assert.Empty(t, dir)
 }

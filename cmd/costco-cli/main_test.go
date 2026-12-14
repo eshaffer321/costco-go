@@ -72,7 +72,14 @@ func TestFormatCommandError(t *testing.T) {
 
 	t.Run("auth error hint preserves -config-dir flag", func(t *testing.T) {
 		got := formatCommandError("getting orders", costco.ErrAuth, cliTarget{customDir: "/tmp/my costco"})
-		assert.Contains(t, got, `costco-cli -config-dir "/tmp/my costco" -cmd import-token`)
+		assert.Contains(t, got, fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", quoteCLIArg("/tmp/my costco")))
+	})
+
+	t.Run("auth error hint quotes shell metacharacters in -config-dir", func(t *testing.T) {
+		for _, dir := range []string{"/tmp/costco$USER", "/tmp/$(whoami)", "/tmp/it's"} {
+			got := formatCommandError("getting orders", costco.ErrAuth, cliTarget{customDir: dir})
+			assert.Contains(t, got, fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", quoteCLIArg(dir)))
+		}
 	})
 }
 
@@ -418,7 +425,7 @@ func TestResolveCLIConfigDir(t *testing.T) {
 		wantDir := filepath.Clean(rawDir)
 		assert.Equal(t, wantDir, target.configDir)
 		assert.Equal(t, wantDir, target.customDir)
-		assert.Equal(t, fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", wantDir), target.commandHint("import-token"))
+		assert.Equal(t, fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", quoteCLIArg(wantDir)), target.commandHint("import-token"))
 	})
 
 	t.Run("empty or whitespace config-dir is rejected", func(t *testing.T) {
@@ -440,6 +447,94 @@ func TestResolveCLIConfigDir(t *testing.T) {
 	})
 }
 
+func TestQuoteCLIArgForOS(t *testing.T) {
+	tests := []struct {
+		name string
+		goos string
+		arg  string
+		want string
+	}{
+		{
+			name: "posix plain path stays unquoted",
+			goos: "linux",
+			arg:  "/tmp/costco/acct-1",
+			want: "/tmp/costco/acct-1",
+		},
+		{
+			name: "posix spaces use single quotes",
+			goos: "darwin",
+			arg:  "/tmp/my costco",
+			want: "'/tmp/my costco'",
+		},
+		{
+			name: "posix dollar variable is literal",
+			goos: "linux",
+			arg:  "/tmp/costco$USER",
+			want: "'/tmp/costco$USER'",
+		},
+		{
+			name: "posix command substitution is literal",
+			goos: "linux",
+			arg:  "/tmp/$(whoami)",
+			want: "'/tmp/$(whoami)'",
+		},
+		{
+			name: "posix backticks are literal",
+			goos: "linux",
+			arg:  "/tmp/`id`",
+			want: "'/tmp/`id`'",
+		},
+		{
+			name: "posix embedded single quote is escaped",
+			goos: "linux",
+			arg:  "/tmp/it's",
+			want: `'/tmp/it'\''s'`,
+		},
+		{
+			name: "posix embedded double quote stays literal inside single quotes",
+			goos: "linux",
+			arg:  `/tmp/a"b`,
+			want: `'/tmp/a"b'`,
+		},
+		{
+			name: "windows drive path stays unquoted without doubling backslashes",
+			goos: "windows",
+			arg:  `C:\Users\alice\costco`,
+			want: `C:\Users\alice\costco`,
+		},
+		{
+			name: "windows UNC path stays unquoted",
+			goos: "windows",
+			arg:  `\\server\share\costco`,
+			want: `\\server\share\costco`,
+		},
+		{
+			name: "windows path with spaces uses double quotes preserving backslashes",
+			goos: "windows",
+			arg:  `C:\Users\my costco`,
+			want: `"C:\Users\my costco"`,
+		},
+		{
+			name: "windows path with trailing backslash escapes closing quote",
+			goos: "windows",
+			arg:  `C:\Users\my costco\`,
+			want: `"C:\Users\my costco\\"`,
+		},
+		{
+			name: "windows embedded double quote is escaped",
+			goos: "windows",
+			arg:  `C:\Users\a\"b`,
+			want: `"C:\Users\a\\\"b"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, quoteCLIArgForOS(tc.arg, tc.goos))
+		})
+	}
+}
+
 func TestCLI_AccountAndConfigDir(t *testing.T) {
 	binPath := filepath.Join(t.TempDir(), "costco-cli")
 	if runtime.GOOS == "windows" {
@@ -454,22 +549,52 @@ func TestCLI_AccountAndConfigDir(t *testing.T) {
 	env := append(os.Environ(), "COSTCO_TEST_CONFIG_PATH="+baseDir)
 
 	t.Run("rejects path traversal and invalid flag combinations", func(t *testing.T) {
-		badArgs := [][]string{
-			{"-account", "../evil", "-cmd", "import-token"},
-			{"-account", "a/b", "-cmd", "info"},
-			{"-account=", "-cmd", "info"},
-			{"-config-dir=", "-cmd", "info"},
-			{"-account", "spouse", "-config-dir", filepath.Join(t.TempDir(), "other"), "-cmd", "info"},
+		// Provide a valid token file so only -account validation prevents writing tokens.
+		validTokenFile := filepath.Join(t.TempDir(), "valid-token.json")
+		exp := time.Now().Add(1 * time.Hour).Unix()
+		require.NoError(t, os.WriteFile(validTokenFile, []byte(tokenJSON(t, exp)), 0600))
+
+		badCases := []struct {
+			args    []string
+			wantErr string
+		}{
+			{
+				args:    []string{"-account", "../evil", "-cmd", "import-token", "-token-file", validTokenFile},
+				wantErr: "invalid -account",
+			},
+			{
+				args:    []string{"-account", "../../evil", "-cmd", "import-token", "-token-file", validTokenFile},
+				wantErr: "invalid -account",
+			},
+			{
+				args:    []string{"-account", "a/b", "-cmd", "info"},
+				wantErr: "invalid -account",
+			},
+			{
+				args:    []string{"-account=", "-cmd", "info"},
+				wantErr: "invalid -account",
+			},
+			{
+				args:    []string{"-config-dir=", "-cmd", "info"},
+				wantErr: "invalid -config-dir",
+			},
+			{
+				args:    []string{"-account", "spouse", "-config-dir", filepath.Join(t.TempDir(), "other"), "-cmd", "info"},
+				wantErr: "-account and -config-dir cannot be used together",
+			},
 		}
-		for _, args := range badArgs {
-			cmd := exec.Command(binPath, args...)
+		for _, tc := range badCases {
+			cmd := exec.Command(binPath, tc.args...)
 			cmd.Env = env
 			out, runErr := cmd.CombinedOutput()
-			require.Error(t, runErr, "expected non-zero exit for args %v, output: %s", args, string(out))
+			require.Error(t, runErr, "expected non-zero exit for args %v, output: %s", tc.args, string(out))
+			assert.Contains(t, string(out), tc.wantErr)
 		}
 
-		// Ensure path traversal attempt created nothing outside baseDir
-		_, statErr := os.Stat(filepath.Join(filepath.Dir(baseDir), "evil"))
+		// Ensure neither ../evil (baseDir/evil) nor ../../evil (parent(baseDir)/evil) was created.
+		_, statErr := os.Stat(filepath.Join(baseDir, "evil"))
+		assert.True(t, os.IsNotExist(statErr))
+		_, statErr = os.Stat(filepath.Join(filepath.Dir(baseDir), "evil"))
 		assert.True(t, os.IsNotExist(statErr))
 	})
 
@@ -527,7 +652,7 @@ func TestCLI_AccountAndConfigDir(t *testing.T) {
 		setupOut, err := setupCmd.CombinedOutput()
 		require.NoError(t, err, "setup failed: %s", string(setupOut))
 		assert.Contains(t, string(setupOut), filepath.Join(customDir, "config.json"))
-		assert.Contains(t, string(setupOut), fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", customDir))
+		assert.Contains(t, string(setupOut), fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", quoteCLIArg(customDir)))
 
 		tokenFile := filepath.Join(t.TempDir(), "token.json")
 		exp := time.Now().Add(1 * time.Hour).Unix()
