@@ -95,7 +95,6 @@ func main() {
 	}
 
 	config := costco.Config{
-		Email:              storedConfig.Email,
 		WarehouseNumber:    storedConfig.WarehouseNumber,
 		TokenRefreshBuffer: 5 * time.Minute,
 	}

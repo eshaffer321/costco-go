@@ -61,7 +61,6 @@ func TestGetOnlineOrdersArrayResponse(t *testing.T) {
 			},
 		},
 		config: Config{
-			Email:           "test@example.com",
 			WarehouseNumber: "847",
 		},
 		token: &TokenResponse{
@@ -111,7 +110,6 @@ func TestEmptyArrayResponse(t *testing.T) {
 			},
 		},
 		config: Config{
-			Email:           "test@example.com",
 			WarehouseNumber: "847",
 		},
 		token: &TokenResponse{

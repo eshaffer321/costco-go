@@ -8,12 +8,11 @@ import (
 // Configuration and options for the Costco client
 
 // Config holds the configuration for creating a new Costco client.
-// Email is used only for logging purposes. Authentication is done via tokens.
-// WarehouseNumber defaults to "847" if not provided.
+// Authentication is done via tokens.
+// WarehouseNumber defaults to "847" (DefaultWarehouse) if empty or whitespace-only.
 // TokenRefreshBuffer controls how early tokens are refreshed (default: 5 minutes before expiry).
 // Logger is optional - if nil, all logs are silently discarded.
 type Config struct {
-	Email              string        // Costco account email (for logging only)
 	WarehouseNumber    string        // Default warehouse number (default: "847")
 	TokenRefreshBuffer time.Duration // How early to refresh tokens before expiry (default: 5min)
 	Logger             *slog.Logger  // Optional structured logger (nil = silent)
@@ -22,7 +21,6 @@ type Config struct {
 // StoredConfig represents user configuration persisted to disk.
 // This is saved to ~/.costco/config.json and contains non-sensitive settings.
 type StoredConfig struct {
-	Email           string `json:"email"`
 	WarehouseNumber string `json:"warehouse_number"`
 }
 
