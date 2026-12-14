@@ -722,6 +722,16 @@ func TestRunCLI(t *testing.T) {
 		assert.Contains(t, stderr.String(), "-config-dir")
 	})
 
+	t.Run("invalid flag syntax returns wrapped flagParseError", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runCLI("costco-cli", []string{"-unknown"}, strings.NewReader(""), &stdout, &stderr)
+		require.Error(t, err)
+		var parseErr flagParseError
+		require.ErrorAs(t, err, &parseErr)
+		assert.Contains(t, parseErr.Error(), "flag provided but not defined: -unknown")
+		assert.NotNil(t, errors.Unwrap(parseErr))
+	})
+
 	t.Run("rejects invalid account and conflicting flags", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		err := runCLI("costco-cli", []string{"-account", "../evil", "-cmd", "info"}, strings.NewReader(""), &stdout, &stderr)
@@ -801,4 +811,77 @@ func TestRunCLI(t *testing.T) {
 		err = runCLI("costco-cli", []string{"-config-dir", validDir, "-cmd", "bogus"}, strings.NewReader(""), &stdout, &stderr)
 		assert.ErrorContains(t, err, "unknown command: bogus")
 	})
+}
+
+func TestCommandWrappers_PropagateTargetHintOnAuthError(t *testing.T) {
+	emptyDir := t.TempDir()
+	client := costco.NewClient(costco.Config{
+		WarehouseNumber: "847",
+		ConfigDir:       emptyDir,
+	})
+	target := cliTarget{configDir: emptyDir, account: "spouse"}
+	now := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
+
+	var out bytes.Buffer
+	err := getOrders(context.Background(), client, target, &out, "2025-01-01", "2025-01-31", 1, 10, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "costco-cli -account spouse -cmd import-token")
+
+	err = getReceipts(context.Background(), client, target, &out, now.AddDate(0, -1, 0), now, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "costco-cli -account spouse -cmd import-token")
+
+	err = getReceiptDetail(context.Background(), client, target, &out, "12345", false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "costco-cli -account spouse -cmd import-token")
+}
+
+func TestCLI_FlagParseErrorsExit2WithoutDuplicateStderr(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "costco-cli")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	buildOut, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "go build failed: %s", string(buildOut))
+
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown flag",
+			args:    []string{"-unknown"},
+			wantErr: "flag provided but not defined: -unknown",
+		},
+		{
+			name:    "invalid integer flag",
+			args:    []string{"-page", "abc"},
+			wantErr: `invalid value "abc" for flag -page`,
+		},
+		{
+			name:    "missing flag value",
+			args:    []string{"-account"},
+			wantErr: "flag needs an argument: -account",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			cmd := exec.Command(binPath, tc.args...)
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			runErr := cmd.Run()
+
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, runErr, &exitErr, "expected exit error for %v, stderr: %s", tc.args, stderr.String())
+			assert.Equal(t, 2, exitErr.ExitCode())
+			assert.Empty(t, stdout.String())
+			assert.Contains(t, stderr.String(), "Usage of ")
+			assert.Equal(t, 1, strings.Count(stderr.String(), tc.wantErr), "parse error must be printed once, got stderr:\n%s", stderr.String())
+		})
+	}
 }

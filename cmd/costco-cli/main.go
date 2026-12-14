@@ -128,10 +128,21 @@ func resolveCLIConfigDir(account string, accountSet bool, configDir string, conf
 	}, nil
 }
 
+type flagParseError struct {
+	err error
+}
+
+func (e flagParseError) Error() string { return e.err.Error() }
+func (e flagParseError) Unwrap() error { return e.err }
+
 func main() {
 	if err := runCLI(os.Args[0], os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
+		}
+		var parseErr flagParseError
+		if errors.As(err, &parseErr) {
+			os.Exit(2)
 		}
 		log.Fatal(err)
 	}
@@ -155,7 +166,10 @@ func runCLI(progName string, args []string, stdin io.Reader, stdout, stderr io.W
 	)
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return flagParseError{err: err}
 	}
 
 	var startSet, endSet, accountSet, configDirSet bool
