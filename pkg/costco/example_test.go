@@ -22,6 +22,19 @@ func ExampleNewClient() {
 	_ = client
 }
 
+func ExampleNewClient_customConfigDir() {
+	// Point separate clients at distinct directories for concurrent multi-login usage.
+	primary := costco.NewClient(costco.Config{
+		WarehouseNumber: "847",
+		ConfigDir:       "/path/to/.costco/accounts/primary",
+	})
+	secondary := costco.NewClient(costco.Config{
+		WarehouseNumber: "847",
+		ConfigDir:       "/path/to/.costco/accounts/secondary",
+	})
+	_, _ = primary, secondary
+}
+
 func ExampleNewClient_withLogger() {
 	// Text logger writing to stdout with caller-defined scoping attributes.
 	textLogger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
