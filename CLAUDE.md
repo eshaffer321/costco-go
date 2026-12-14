@@ -446,40 +446,40 @@ Before adding a new dependency, consider:
 
 ## Release Workflow Example
 
-Here's a complete example of releasing version 0.2.0 with a new feature:
+Here's a complete example of releasing version 0.3.0 with a new feature:
 
 ```bash
 # 1. Make your changes and test them
 go test ./pkg/costco -v
 
 # 2. Update pkg/costco/constants.go
-# Change: Version = "0.1.0"
-# To:     Version = "0.2.0"
+# Change: Version = "0.2.1"
+# To:     Version = "0.3.0"
 
 # 3. Update CHANGELOG.md
 # Add new section:
-## [0.2.0] - 2025-10-20
+## [0.3.0] - 2025-10-20
 
 ### Added
 - New method to fetch membership details
 
 # 4. Update README.md version badge
-# Change: version-0.1.0
-# To:     version-0.2.0
+# Change: version-0.2.1
+# To:     version-0.3.0
 
 # 5. Commit your changes
 git add .
-git commit -m "Release v0.2.0"
+git commit -m "Release v0.3.0"
 
 # 6. Create and push tag
-git tag v0.2.0 -m "Release v0.2.0 - Add membership details API"
+git tag v0.3.0 -m "Release v0.3.0 - Add membership details API"
 git push origin main
-git push origin v0.2.0
+git push origin v0.3.0
 ```
 
 Now users can install with:
 ```bash
-go get github.com/eshaffer321/costco-go/pkg/costco@v0.2.0
+go get github.com/eshaffer321/costco-go/pkg/costco@v0.3.0
 ```
 
 ## Questions or Issues?
