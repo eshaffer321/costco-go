@@ -51,24 +51,21 @@ func (c *Client) getLogger() *slog.Logger {
 }
 
 // NewClient creates a new Costco API client with the given configuration.
-// The client handles authentication, token management, and all API operations.
-// If tokens exist in ~/.costco/tokens.json, they will be automatically loaded and used.
+// The client manages token refresh and GraphQL API operations.
+// If tokens exist in ~/.costco/tokens.json (imported via `costco-cli -cmd import-token`),
+// they are automatically loaded and refreshed before expiry.
 //
 // Configuration options:
-//   - Email: Costco account email (required)
-//   - Password: Costco account password (required)
-//   - WarehouseNumber: Default warehouse (default: "847")
+//   - WarehouseNumber: Warehouse number sent with online order queries (e.g., "847")
 //   - TokenRefreshBuffer: How early to refresh tokens before expiry (default: 5 minutes)
-//   - Logger: Optional slog.Logger for debugging (default: silent mode)
+//   - Logger: Optional slog.Logger for structured logging (default: silent mode)
 //
 // Example:
 //
 //	config := costco.Config{
-//	    Email:              "user@example.com",
-//	    Password:           "password",
-//	    WarehouseNumber:    "847",
-//	    TokenRefreshBuffer: 5 * time.Minute,
-//	    Logger:             slog.Default(),
+//		WarehouseNumber:    "847",
+//		TokenRefreshBuffer: 5 * time.Minute,
+//		Logger:             slog.Default(),
 //	}
 //	client := costco.NewClient(config)
 func NewClient(config Config) *Client {

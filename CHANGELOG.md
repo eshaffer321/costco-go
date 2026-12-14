@@ -234,7 +234,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 See `MIGRATION_v0.2.0.md` for detailed upgrade instructions. Key changes:
 - Update code using `GetItemHistory()`, `GetSpendingSummary()`, or `GetFrequentItems()` to use new named types
 - No changes needed for core API methods (`GetOnlineOrders`, `GetReceipts`, `GetReceiptDetail`)
-- Import path remains the same: `github.com/costco-go/pkg/costco`
+- Import path remains unchanged in v0.2.0 (corrected to `github.com/eshaffer321/costco-go/pkg/costco` in v0.2.1)
 
 [0.2.0]: https://github.com/eshaffer321/costco-go/compare/v0.1.1...v0.2.0
 
@@ -266,4 +266,4 @@ See `MIGRATION_v0.2.0.md` for detailed upgrade instructions. Key changes:
 - Linting and formatting issues
 - Test failures with structured logging
 
-[0.1.0]: https://github.com/costco-go/compare/v0.1.0
+[0.1.0]: https://github.com/eshaffer321/costco-go/releases/tag/v0.1.0
