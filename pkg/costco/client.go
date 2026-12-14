@@ -79,22 +79,24 @@ func NewClient(config Config) *Client {
 		config.WarehouseNumber = DefaultWarehouse
 	}
 
-	config.ConfigDir = strings.TrimSpace(config.ConfigDir)
 	var resolvedConfigDir string
 	var configDirErr error
-	if config.ConfigDir != "" {
+	if strings.TrimSpace(config.ConfigDir) != "" {
 		if absDir, err := filepath.Abs(config.ConfigDir); err != nil {
 			configDirErr = fmt.Errorf("resolving config directory %q: %w", config.ConfigDir, err)
 		} else {
 			resolvedConfigDir = absDir
 			config.ConfigDir = absDir
 		}
-	} else if defaultDir, err := getConfigPath(); err != nil {
-		configDirErr = err
-	} else if absDir, err := filepath.Abs(defaultDir); err != nil {
-		configDirErr = fmt.Errorf("resolving default config directory %q: %w", defaultDir, err)
 	} else {
-		resolvedConfigDir = absDir
+		config.ConfigDir = ""
+		if defaultDir, err := getConfigPath(); err != nil {
+			configDirErr = err
+		} else if absDir, err := filepath.Abs(defaultDir); err != nil {
+			configDirErr = fmt.Errorf("resolving default config directory %q: %w", defaultDir, err)
+		} else {
+			resolvedConfigDir = absDir
+		}
 	}
 
 	if config.TokenRefreshBuffer == 0 {
@@ -141,8 +143,8 @@ func (c *Client) resolveConfigDir() (string, error) {
 	if c.configDir != "" {
 		return c.configDir, nil
 	}
-	if dir := strings.TrimSpace(c.config.ConfigDir); dir != "" {
-		return filepath.Abs(dir)
+	if strings.TrimSpace(c.config.ConfigDir) != "" {
+		return filepath.Abs(c.config.ConfigDir)
 	}
 	defaultDir, err := getConfigPath()
 	if err != nil {

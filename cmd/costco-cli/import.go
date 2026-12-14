@@ -124,20 +124,21 @@ func runImportTokensInteractive(out io.Writer, waitIn io.Reader, configDir strin
 	return processTokenJSON(data, configDir, out)
 }
 
-func runImportTokens(configDir string) error {
-	// If a file path was given, or stdin is piped (not a terminal), read
-	// straight from stdin - this keeps scripted/non-interactive usage working.
-	if !isInteractive(os.Stdin) {
-		return importTokens(os.Stdin, configDir, os.Stdout)
+func runImportTokens(configDir string, in io.Reader, out io.Writer) error {
+	// If stdin is piped (not a terminal), read straight from stdin -
+	// this keeps scripted/non-interactive usage working.
+	inFile, isFile := in.(*os.File)
+	if !isFile || !isInteractive(inFile) {
+		return importTokens(in, configDir, out)
 	}
 
-	return runImportTokensInteractive(os.Stdout, os.Stdin, configDir, editTokenJSON, runEditorCmd)
+	return runImportTokensInteractive(out, in, configDir, editTokenJSON, runEditorCmd)
 }
 
-func runImportTokensFromFile(path, configDir string) error {
+func runImportTokensFromFile(path, configDir string, out io.Writer) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading token file: %w", err)
 	}
-	return processTokenJSON(data, configDir, os.Stdout)
+	return processTokenJSON(data, configDir, out)
 }

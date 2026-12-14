@@ -109,11 +109,10 @@ func resolveCLIConfigDir(account string, accountSet bool, configDir string, conf
 		}, nil
 	}
 	if configDirSet {
-		trimmed := strings.TrimSpace(configDir)
-		if trimmed == "" {
+		if strings.TrimSpace(configDir) == "" {
 			return cliTarget{}, fmt.Errorf("invalid -config-dir %q (must not be empty)", configDir)
 		}
-		cleaned := filepath.Clean(trimmed)
+		cleaned := filepath.Clean(configDir)
 		return cliTarget{
 			configDir: cleaned,
 			customDir: cleaned,
@@ -130,23 +129,37 @@ func resolveCLIConfigDir(account string, accountSet bool, configDir string, conf
 }
 
 func main() {
+	if err := runCLI(os.Args[0], os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		log.Fatal(err)
+	}
+}
+
+func runCLI(progName string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet(progName, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
 	var (
-		command    = flag.String("cmd", "", "Command: setup, import-token, info, orders, receipts, receipt-detail")
-		account    = flag.String("account", "", "Named account (stores config/tokens in ~/.costco/accounts/<name>)")
-		configDir  = flag.String("config-dir", "", "Custom directory for config.json and tokens.json (cannot be used with -account)")
-		startDate  = flag.String("start", "", "Start date (YYYY-MM-DD)")
-		endDate    = flag.String("end", "", "End date (YYYY-MM-DD)")
-		barcode    = flag.String("barcode", "", "Receipt barcode (for receipt-detail)")
-		pageNumber = flag.Int("page", 1, "Page number for orders")
-		pageSize   = flag.Int("size", 10, "Page size for orders")
-		outputJSON = flag.Bool("json", false, "Output as JSON")
-		tokenFile  = flag.String("token-file", "", "Path to a file containing the token JSON (for import-token)")
+		command    = fs.String("cmd", "", "Command: setup, import-token, info, orders, receipts, receipt-detail")
+		account    = fs.String("account", "", "Named account (stores config/tokens in ~/.costco/accounts/<name>)")
+		configDir  = fs.String("config-dir", "", "Custom directory for config.json and tokens.json (cannot be used with -account)")
+		startDate  = fs.String("start", "", "Start date (YYYY-MM-DD)")
+		endDate    = fs.String("end", "", "End date (YYYY-MM-DD)")
+		barcode    = fs.String("barcode", "", "Receipt barcode (for receipt-detail)")
+		pageNumber = fs.Int("page", 1, "Page number for orders")
+		pageSize   = fs.Int("size", 10, "Page size for orders")
+		outputJSON = fs.Bool("json", false, "Output as JSON")
+		tokenFile  = fs.String("token-file", "", "Path to a file containing the token JSON (for import-token)")
 	)
 
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	var startSet, endSet, accountSet, configDirSet bool
-	flag.Visit(func(f *flag.Flag) {
+	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "start":
 			startSet = true
@@ -161,57 +174,45 @@ func main() {
 
 	target, targetErr := resolveCLIConfigDir(*account, accountSet, *configDir, configDirSet)
 	if targetErr != nil {
-		log.Fatal(targetErr)
+		return targetErr
 	}
 
 	startTime, endTime, dateErr := parseDateRange(*startDate, startSet, *endDate, endSet, time.Now())
 	if dateErr != nil {
-		log.Fatal(dateErr)
+		return dateErr
 	}
 
-	// Handle setup and info commands first
-	if *command == "setup" {
-		if err := setupCredentials(target); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-
-	if *command == "import-token" {
-		var importErr error
+	// Handle setup, import-token, and info commands first
+	switch *command {
+	case "setup":
+		return setupCredentialsWithIO(target, stdin, stdout)
+	case "import-token":
 		if *tokenFile != "" {
-			importErr = runImportTokensFromFile(*tokenFile, target.configDir)
-		} else {
-			importErr = runImportTokens(target.configDir)
+			return runImportTokensFromFile(*tokenFile, target.configDir, stdout)
 		}
-		if importErr != nil {
-			log.Fatal(importErr)
-		}
-		return
-	}
-
-	if *command == "info" {
-		fmt.Println(costco.GetConfigInfoForDir(target.configDir))
-		return
+		return runImportTokens(target.configDir, stdin, stdout)
+	case "info":
+		fmt.Fprintln(stdout, costco.GetConfigInfoForDir(target.configDir))
+		return nil
 	}
 
 	// Load stored config
 	storedConfig, err := costco.LoadConfigFromDir(target.configDir)
 	if err != nil {
-		log.Fatalf("Error loading config: %v", err)
+		return fmt.Errorf("error loading config: %w", err)
 	}
 
 	if storedConfig == nil {
-		log.Fatalf("No configuration found in %s. Run '%s' first", target.configDir, target.commandHint("setup"))
+		return fmt.Errorf("no configuration found in %s; run '%s' first", target.configDir, target.commandHint("setup"))
 	}
 
 	// Check if we have valid tokens
 	tokens, err := costco.LoadTokensFromDir(target.configDir)
 	if err != nil {
-		log.Fatalf("Error loading tokens: %v", err)
+		return fmt.Errorf("error loading tokens: %w", err)
 	}
 	if tokens == nil || time.Now().After(tokens.RefreshTokenExpiresAt) {
-		log.Fatalf("No valid tokens found in %s. Run '%s' to import tokens from your browser", target.configDir, target.commandHint("import-token"))
+		return fmt.Errorf("no valid tokens found in %s; run '%s' to import tokens from your browser", target.configDir, target.commandHint("import-token"))
 	}
 
 	config := costco.Config{
@@ -225,16 +226,16 @@ func main() {
 
 	switch *command {
 	case "orders":
-		getOrders(ctx, client, target, startTime.Format(dateLayout), endTime.Format(dateLayout), *pageNumber, *pageSize, *outputJSON)
+		return getOrders(ctx, client, target, stdout, startTime.Format(dateLayout), endTime.Format(dateLayout), *pageNumber, *pageSize, *outputJSON)
 	case "receipts":
-		getReceipts(ctx, client, target, startTime, endTime, *outputJSON)
+		return getReceipts(ctx, client, target, stdout, startTime, endTime, *outputJSON)
 	case "receipt-detail":
 		if *barcode == "" {
-			log.Fatal("Barcode is required for receipt-detail command")
+			return errors.New("barcode is required for receipt-detail command")
 		}
-		getReceiptDetail(ctx, client, target, *barcode, *outputJSON)
+		return getReceiptDetail(ctx, client, target, stdout, *barcode, *outputJSON)
 	default:
-		log.Fatalf("Unknown command: %s", *command)
+		return fmt.Errorf("unknown command: %s", *command)
 	}
 }
 
@@ -269,22 +270,23 @@ func formatCommandError(action string, err error, target cliTarget) string {
 	return msg
 }
 
-func getOrders(ctx context.Context, client *costco.Client, target cliTarget, startDate, endDate string, pageNumber, pageSize int, outputJSON bool) {
+func getOrders(ctx context.Context, client *costco.Client, target cliTarget, out io.Writer, startDate, endDate string, pageNumber, pageSize int, outputJSON bool) error {
 	orders, err := client.GetOnlineOrders(ctx, startDate, endDate, pageNumber, pageSize)
 	if err != nil {
-		log.Fatal(formatCommandError("getting orders", err, target))
+		return errors.New(formatCommandError("getting orders", err, target))
 	}
 
 	if outputJSON {
-		encoder := json.NewEncoder(os.Stdout)
+		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
 		if err = encoder.Encode(orders); err != nil {
-			log.Fatalf("Error encoding JSON: %v", err)
+			return fmt.Errorf("error encoding JSON: %w", err)
 		}
-		return
+		return nil
 	}
 
-	printOrders(os.Stdout, orders, startDate, endDate, pageNumber)
+	printOrders(out, orders, startDate, endDate, pageNumber)
+	return nil
 }
 
 func printOrders(w io.Writer, orders *costco.OnlineOrdersResponse, startDate, endDate string, pageNumber int) {
@@ -313,26 +315,27 @@ func printOrders(w io.Writer, orders *costco.OnlineOrdersResponse, startDate, en
 	}
 }
 
-func getReceipts(ctx context.Context, client *costco.Client, target cliTarget, startTime, endTime time.Time, outputJSON bool) {
+func getReceipts(ctx context.Context, client *costco.Client, target cliTarget, out io.Writer, startTime, endTime time.Time, outputJSON bool) error {
 	// Convert date format for receipts API (M/DD/YYYY)
 	startDateFormatted := startTime.Format(receiptDateLayout)
 	endDateFormatted := endTime.Format(receiptDateLayout)
 
 	receipts, err := client.GetReceipts(ctx, startDateFormatted, endDateFormatted, "all", "all")
 	if err != nil {
-		log.Fatal(formatCommandError("getting receipts", err, target))
+		return errors.New(formatCommandError("getting receipts", err, target))
 	}
 
 	if outputJSON {
-		encoder := json.NewEncoder(os.Stdout)
+		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
 		if err = encoder.Encode(receipts); err != nil {
-			log.Fatalf("Error encoding JSON: %v", err)
+			return fmt.Errorf("error encoding JSON: %w", err)
 		}
-		return
+		return nil
 	}
 
-	printReceipts(os.Stdout, receipts, startTime.Format(dateLayout), endTime.Format(dateLayout))
+	printReceipts(out, receipts, startTime.Format(dateLayout), endTime.Format(dateLayout))
+	return nil
 }
 
 func printReceipts(w io.Writer, receipts *costco.ReceiptsWithCountsResponse, startDate, endDate string) {
@@ -350,22 +353,23 @@ func printReceipts(w io.Writer, receipts *costco.ReceiptsWithCountsResponse, sta
 	}
 }
 
-func getReceiptDetail(ctx context.Context, client *costco.Client, target cliTarget, barcode string, outputJSON bool) {
+func getReceiptDetail(ctx context.Context, client *costco.Client, target cliTarget, out io.Writer, barcode string, outputJSON bool) error {
 	receipt, err := client.GetReceiptDetail(ctx, barcode, "warehouse")
 	if err != nil {
-		log.Fatal(formatCommandError("getting receipt detail", err, target))
+		return errors.New(formatCommandError("getting receipt detail", err, target))
 	}
 
 	if outputJSON {
-		encoder := json.NewEncoder(os.Stdout)
+		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
 		if err = encoder.Encode(receipt); err != nil {
-			log.Fatalf("Error encoding JSON: %v", err)
+			return fmt.Errorf("error encoding JSON: %w", err)
 		}
-		return
+		return nil
 	}
 
-	printReceiptDetail(os.Stdout, receipt)
+	printReceiptDetail(out, receipt)
+	return nil
 }
 
 func printReceiptDetail(w io.Writer, receipt *costco.Receipt) {

@@ -2605,13 +2605,41 @@ func TestNewClient_ConfigDir(t *testing.T) {
 		}))
 
 		client := NewClient(Config{
-			ConfigDir: "  " + customDir + "  ",
+			ConfigDir: customDir,
 		})
 
 		require.NotNil(t, client.token)
 		assert.Equal(t, filepath.Clean(customDir), client.configDir)
 		assert.Equal(t, customID, client.token.IDToken)
 		assert.Equal(t, "custom-refresh", client.token.RefreshToken)
+	})
+
+	t.Run("explicit ConfigDir preserves meaningful trailing space distinct from sibling", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from directory names")
+		}
+		parent := t.TempDir()
+		dirWithSpace := filepath.Join(parent, "account ")
+		siblingDir := filepath.Join(parent, "account")
+
+		spaceID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+		siblingID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+		require.NoError(t, SaveTokensToDir(dirWithSpace, &StoredTokens{
+			IDToken:      spaceID,
+			RefreshToken: "space-refresh",
+			TokenExpiry:  time.Now().Add(2 * time.Hour),
+		}))
+		require.NoError(t, SaveTokensToDir(siblingDir, &StoredTokens{
+			IDToken:      siblingID,
+			RefreshToken: "sibling-refresh",
+			TokenExpiry:  time.Now().Add(1 * time.Hour),
+		}))
+
+		client := NewClient(Config{ConfigDir: dirWithSpace})
+		assert.Equal(t, dirWithSpace, client.configDir)
+		require.NotNil(t, client.token)
+		assert.Equal(t, spaceID, client.token.IDToken)
+		assert.Equal(t, "space-refresh", client.token.RefreshToken)
 	})
 
 	t.Run("explicit ConfigDir with no tokens does not fall back to default dir", func(t *testing.T) {
@@ -2871,8 +2899,8 @@ func TestClient_RefreshUsesStoredConfigDirNotGlobalEnv(t *testing.T) {
 }
 
 func TestClient_ResolveConfigDirFallbackForStructLiteral(t *testing.T) {
-	customDir := t.TempDir()
-	c := &Client{config: Config{ConfigDir: " " + customDir + " "}}
+	customDir := filepath.Join(t.TempDir(), "account ")
+	c := &Client{config: Config{ConfigDir: customDir}}
 	got, err := c.resolveConfigDir()
 	require.NoError(t, err)
 	want, err := filepath.Abs(customDir)
@@ -2956,13 +2984,66 @@ func TestClient_ConfigDirErrDoesNotFallBackToDefault(t *testing.T) {
 	defaultDir := t.TempDir()
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
 
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
 	c := &Client{
 		config:       Config{ConfigDir: "relative-dir"},
 		configDirErr: errors.New("getwd failed"),
+		logger:       logger,
 	}
 	dir, err := c.resolveConfigDir()
 	assert.ErrorContains(t, err, "getwd failed")
 	assert.Empty(t, dir)
+
+	// commitRefreshedToken must log a warning and leave defaultDir untouched when configDirErr is set.
+	newID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+	err = c.commitRefreshedToken(context.Background(), 0, &TokenResponse{
+		IDToken:               newID,
+		RefreshToken:          "refreshed",
+		RefreshTokenExpiresIn: 3600,
+	}, time.Now().Add(1*time.Hour))
+	require.NoError(t, err)
+	assert.Contains(t, logBuf.String(), "failed to save refreshed tokens")
+	assert.Contains(t, logBuf.String(), "getwd failed")
+
+	defaultTokens, loadErr := LoadTokensFromDir(defaultDir)
+	require.NoError(t, loadErr)
+	assert.Nil(t, defaultTokens)
+}
+
+func TestClient_CommitRefreshedTokenLogsWarnOnSaveFailure(t *testing.T) {
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0600))
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	c := NewClient(Config{
+		ConfigDir: blockingFile,
+		Logger:    logger,
+	})
+
+	newID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+	err := c.commitRefreshedToken(context.Background(), 0, &TokenResponse{
+		IDToken:               newID,
+		RefreshToken:          "refreshed",
+		RefreshTokenExpiresIn: 3600,
+	}, time.Now().Add(1*time.Hour))
+	require.NoError(t, err)
+	assert.Contains(t, logBuf.String(), "failed to save refreshed tokens")
+}
+
+func TestClient_ResolveConfigDirDefaultFallbackForStructLiteral(t *testing.T) {
+	defaultDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+
+	c := &Client{}
+	got, err := c.resolveConfigDir()
+	require.NoError(t, err)
+	want, err := filepath.Abs(defaultDir)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
 }
 
 func TestClient_DotConfigDirPreservesTrailingSpaceDirectoryName(t *testing.T) {

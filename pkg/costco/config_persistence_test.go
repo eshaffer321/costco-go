@@ -259,14 +259,14 @@ func TestSaveConfig_OmitsEmailField(t *testing.T) {
 }
 
 func TestDefaultConfigDir(t *testing.T) {
-	t.Run("respects and cleans padded COSTCO_TEST_CONFIG_PATH", func(t *testing.T) {
+	t.Run("respects and cleans COSTCO_TEST_CONFIG_PATH while preserving meaningful whitespace", func(t *testing.T) {
 		tempDir := t.TempDir()
-		raw := "  " + filepath.Join(tempDir, "sub", "..", "cfg") + "  "
+		raw := filepath.Join(tempDir, "sub", "..", "account ")
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", raw)
 
 		dir, err := DefaultConfigDir()
 		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(tempDir, "cfg"), dir)
+		assert.Equal(t, filepath.Join(tempDir, "account "), dir)
 	})
 
 	t.Run("falls back to HOME/.costco when env var is empty or whitespace-only", func(t *testing.T) {

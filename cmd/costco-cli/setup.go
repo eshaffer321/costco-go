@@ -5,16 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/eshaffer321/costco-go/pkg/costco"
 )
-
-func setupCredentials(target cliTarget) error {
-	return setupCredentialsWithIO(target, os.Stdin, os.Stdout)
-}
 
 func setupCredentialsWithIO(target cliTarget, in io.Reader, out io.Writer) error {
 	reader := bufio.NewReader(in)

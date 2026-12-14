@@ -26,7 +26,7 @@ func DefaultConfigDir() (string, error) {
 
 func getConfigPath() (string, error) {
 	// Allow overriding config path for testing
-	if testPath := strings.TrimSpace(os.Getenv("COSTCO_TEST_CONFIG_PATH")); testPath != "" {
+	if testPath := os.Getenv("COSTCO_TEST_CONFIG_PATH"); strings.TrimSpace(testPath) != "" {
 		return filepath.Clean(testPath), nil
 	}
 

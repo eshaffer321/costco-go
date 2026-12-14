@@ -128,8 +128,10 @@ func TestRunImportTokensFromFile_Success(t *testing.T) {
 	path := filepath.Join(dir, "token.json")
 	require.NoError(t, os.WriteFile(path, []byte(tokenJSON(t, exp)), 0o600))
 
-	err := runImportTokensFromFile(path, targetDir)
+	var out bytes.Buffer
+	err := runImportTokensFromFile(path, targetDir, &out)
 	require.NoError(t, err)
+	assert.Contains(t, out.String(), filepath.Join(targetDir, "tokens.json"))
 
 	_, statErr := os.Stat(filepath.Join(targetDir, "tokens.json"))
 	assert.NoError(t, statErr)
@@ -141,7 +143,8 @@ func TestRunImportTokensFromFile_Success(t *testing.T) {
 func TestRunImportTokensFromFile_MissingFile(t *testing.T) {
 	configDir := withTempConfig(t)
 
-	err := runImportTokensFromFile(filepath.Join(t.TempDir(), "does-not-exist.json"), configDir)
+	var out bytes.Buffer
+	err := runImportTokensFromFile(filepath.Join(t.TempDir(), "does-not-exist.json"), configDir, &out)
 	assert.ErrorContains(t, err, "reading token file")
 }
 

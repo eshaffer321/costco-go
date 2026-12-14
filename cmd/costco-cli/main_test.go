@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"os"
@@ -418,14 +419,21 @@ func TestResolveCLIConfigDir(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit config-dir resolves cleaned path", func(t *testing.T) {
+	t.Run("explicit config-dir resolves cleaned path and preserves meaningful whitespace", func(t *testing.T) {
 		rawDir := filepath.Join(t.TempDir(), "custom", "..", "acct-dir")
-		target, err := resolveCLIConfigDir("", false, " "+rawDir+" ", true)
+		target, err := resolveCLIConfigDir("", false, rawDir, true)
 		require.NoError(t, err)
 		wantDir := filepath.Clean(rawDir)
 		assert.Equal(t, wantDir, target.configDir)
 		assert.Equal(t, wantDir, target.customDir)
 		assert.Equal(t, fmt.Sprintf("costco-cli -config-dir %s -cmd import-token", quoteCLIArg(wantDir)), target.commandHint("import-token"))
+
+		// Cleaning "account /." preserves the trailing space consistently with pkg/costco.
+		spacedRaw := filepath.Join(t.TempDir(), "account ") + string(os.PathSeparator) + "."
+		spacedTarget, err := resolveCLIConfigDir("", false, spacedRaw, true)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Clean(spacedRaw), spacedTarget.configDir)
+		assert.True(t, strings.HasSuffix(spacedTarget.configDir, "account "))
 	})
 
 	t.Run("empty or whitespace config-dir is rejected", func(t *testing.T) {
@@ -699,5 +707,98 @@ func TestCLI_AccountAndConfigDir(t *testing.T) {
 		ordersOut2, err := ordersCmd2.CombinedOutput()
 		require.Error(t, err)
 		assert.Contains(t, string(ordersOut2), "costco-cli -account notokens -cmd import-token")
+	})
+}
+
+func TestRunCLI(t *testing.T) {
+	baseDir := withTempConfig(t)
+
+	t.Run("help prints usage and returns flag.ErrHelp", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runCLI("costco-cli", []string{"-help"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorIs(t, err, flag.ErrHelp)
+		assert.Contains(t, stderr.String(), "Usage of costco-cli")
+		assert.Contains(t, stderr.String(), "-account")
+		assert.Contains(t, stderr.String(), "-config-dir")
+	})
+
+	t.Run("rejects invalid account and conflicting flags", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runCLI("costco-cli", []string{"-account", "../evil", "-cmd", "info"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "invalid -account")
+
+		err = runCLI("costco-cli", []string{"-account", "spouse", "-config-dir", t.TempDir(), "-cmd", "info"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "-account and -config-dir cannot be used together")
+	})
+
+	t.Run("rejects invalid date flags", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runCLI("costco-cli", []string{"-cmd", "orders", "-start", "2025-1-5", "-end", "2025-01-31"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "-start")
+	})
+
+	t.Run("setup, import-token (stdin and file), and info for named account", func(t *testing.T) {
+		accountDir := filepath.Join(baseDir, "accounts", "partner")
+		var stdout, stderr bytes.Buffer
+
+		require.NoError(t, runCLI("costco-cli", []string{"-account", "partner", "-cmd", "setup"}, strings.NewReader("444\n"), &stdout, &stderr))
+		assert.Contains(t, stdout.String(), filepath.Join(accountDir, "config.json"))
+		assert.Contains(t, stdout.String(), "costco-cli -account partner -cmd import-token")
+
+		exp := time.Now().Add(1 * time.Hour).Unix()
+		stdout.Reset()
+		require.NoError(t, runCLI("costco-cli", []string{"-account", "partner", "-cmd", "import-token"}, strings.NewReader(tokenJSON(t, exp)), &stdout, &stderr))
+		assert.Contains(t, stdout.String(), filepath.Join(accountDir, "tokens.json"))
+
+		tokenFile := filepath.Join(t.TempDir(), "tok.json")
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenJSON(t, exp)), 0600))
+		stdout.Reset()
+		require.NoError(t, runCLI("costco-cli", []string{"-account", "partner", "-cmd", "import-token", "-token-file", tokenFile}, strings.NewReader(""), &stdout, &stderr))
+		assert.Contains(t, stdout.String(), filepath.Join(accountDir, "tokens.json"))
+
+		stdout.Reset()
+		require.NoError(t, runCLI("costco-cli", []string{"-account", "partner", "-cmd", "info"}, strings.NewReader(""), &stdout, &stderr))
+		assert.Contains(t, stdout.String(), "Config directory: "+accountDir)
+		assert.Contains(t, stdout.String(), "config.json (exists)")
+		assert.Contains(t, stdout.String(), "tokens.json (exists)")
+	})
+
+	t.Run("API command prechecks: missing config, corrupt config, missing/corrupt tokens, missing barcode, unknown command", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		// Missing config
+		err := runCLI("costco-cli", []string{"-account", "missing", "-cmd", "orders"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "costco-cli -account missing -cmd setup")
+
+		// Corrupt config
+		corruptDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(corruptDir, "config.json"), []byte("{"), 0600))
+		err = runCLI("costco-cli", []string{"-config-dir", corruptDir, "-cmd", "orders"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "error loading config")
+
+		// Valid config, missing tokens
+		validDir := t.TempDir()
+		require.NoError(t, costco.SaveConfigToDir(validDir, &costco.StoredConfig{WarehouseNumber: "847"}))
+		err = runCLI("costco-cli", []string{"-config-dir", validDir, "-cmd", "orders"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "no valid tokens found")
+
+		// Corrupt tokens
+		require.NoError(t, os.WriteFile(filepath.Join(validDir, "tokens.json"), []byte("{"), 0600))
+		err = runCLI("costco-cli", []string{"-config-dir", validDir, "-cmd", "orders"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "error loading tokens")
+
+		// Valid config + valid tokens -> receipt-detail missing barcode & unknown command
+		require.NoError(t, costco.SaveTokensToDir(validDir, &costco.StoredTokens{
+			IDToken:               buildImportTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+			RefreshToken:          "valid-refresh",
+			TokenExpiry:           time.Now().Add(1 * time.Hour),
+			RefreshTokenExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+		}))
+
+		err = runCLI("costco-cli", []string{"-config-dir", validDir, "-cmd", "receipt-detail"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "barcode is required")
+
+		err = runCLI("costco-cli", []string{"-config-dir", validDir, "-cmd", "bogus"}, strings.NewReader(""), &stdout, &stderr)
+		assert.ErrorContains(t, err, "unknown command: bogus")
 	})
 }
