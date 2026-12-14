@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -10,41 +12,33 @@ import (
 )
 
 func setupCredentials() error {
-	reader := bufio.NewReader(os.Stdin)
+	return setupCredentialsWithIO(os.Stdin, os.Stdout)
+}
+
+func setupCredentialsWithIO(in io.Reader, out io.Writer) error {
+	reader := bufio.NewReader(in)
 
 	// Load existing config if any
 	existingConfig, _ := costco.LoadConfig()
 
-	fmt.Println("Costco CLI Setup")
-	fmt.Println("================")
-	fmt.Println("Your credentials will be stored in ~/.costco/")
-	fmt.Println()
-
-	// Get email
-	defaultEmail := ""
-	if existingConfig != nil && existingConfig.Email != "" {
-		defaultEmail = existingConfig.Email
-		fmt.Printf("Email [%s]: ", defaultEmail)
-	} else {
-		fmt.Print("Email: ")
-	}
-
-	email, _ := reader.ReadString('\n')
-	email = strings.TrimSpace(email)
-	if email == "" && defaultEmail != "" {
-		email = defaultEmail
-	}
+	fmt.Fprintln(out, "Costco CLI Setup")
+	fmt.Fprintln(out, "================")
+	fmt.Fprintln(out, "Your configuration will be stored in ~/.costco/")
+	fmt.Fprintln(out)
 
 	// Get warehouse
-	defaultWarehouse := "847"
-	if existingConfig != nil && existingConfig.WarehouseNumber != "" {
-		defaultWarehouse = existingConfig.WarehouseNumber
-		fmt.Printf("Warehouse Number [%s]: ", defaultWarehouse)
-	} else {
-		fmt.Printf("Warehouse Number [%s]: ", defaultWarehouse)
+	defaultWarehouse := costco.DefaultWarehouse
+	if existingConfig != nil {
+		if existing := strings.TrimSpace(existingConfig.WarehouseNumber); existing != "" {
+			defaultWarehouse = existing
+		}
 	}
+	fmt.Fprintf(out, "Warehouse Number [%s]: ", defaultWarehouse)
 
-	warehouse, _ := reader.ReadString('\n')
+	warehouse, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("failed to read warehouse number: %w", err)
+	}
 	warehouse = strings.TrimSpace(warehouse)
 	if warehouse == "" {
 		warehouse = defaultWarehouse
@@ -52,7 +46,6 @@ func setupCredentials() error {
 
 	// Save config
 	config := &costco.StoredConfig{
-		Email:           email,
 		WarehouseNumber: warehouse,
 	}
 
@@ -60,10 +53,10 @@ func setupCredentials() error {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 
-	fmt.Println("\n✓ Configuration saved to ~/.costco/config.json")
-	fmt.Println("\nSetup complete! Next, run:")
-	fmt.Println("  costco-cli -cmd import-token")
-	fmt.Println("\nThen log in to costco.com in your browser and paste the OAuth token response.")
+	fmt.Fprintln(out, "\n✓ Configuration saved to ~/.costco/config.json")
+	fmt.Fprintln(out, "\nSetup complete! Next, run:")
+	fmt.Fprintln(out, "  costco-cli -cmd import-token")
+	fmt.Fprintln(out, "\nThen log in to costco.com in your browser and paste the OAuth token response.")
 
 	return nil
 }

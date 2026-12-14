@@ -56,7 +56,7 @@ func (c *Client) getLogger() *slog.Logger {
 // they are automatically loaded and refreshed before expiry.
 //
 // Configuration options:
-//   - WarehouseNumber: Warehouse number sent with online order queries (e.g., "847")
+//   - WarehouseNumber: Warehouse number sent with online order queries (default: "847")
 //   - TokenRefreshBuffer: How early to refresh tokens before expiry (default: 5 minutes)
 //   - Logger: Optional slog.Logger for structured logging (default: silent mode)
 //
@@ -69,6 +69,11 @@ func (c *Client) getLogger() *slog.Logger {
 //	}
 //	client := costco.NewClient(config)
 func NewClient(config Config) *Client {
+	config.WarehouseNumber = strings.TrimSpace(config.WarehouseNumber)
+	if config.WarehouseNumber == "" {
+		config.WarehouseNumber = DefaultWarehouse
+	}
+
 	if config.TokenRefreshBuffer == 0 {
 		config.TokenRefreshBuffer = 5 * time.Minute
 	}

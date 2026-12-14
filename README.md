@@ -1,6 +1,6 @@
 # Costco Go Client
 
-[![Version](https://img.shields.io/badge/version-0.4.3-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.4.3)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](https://github.com/eshaffer321/costco-go/releases/tag/v0.5.0)
 
 A Go client library and CLI for accessing Costco order history and receipt data via their GraphQL API.
 
@@ -25,7 +25,7 @@ go get github.com/eshaffer321/costco-go/pkg/costco
 Or install a specific version:
 
 ```bash
-go get github.com/eshaffer321/costco-go/pkg/costco@v0.4.3
+go get github.com/eshaffer321/costco-go/pkg/costco@v0.5.0
 ```
 
 ## Library Usage

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Removed
+- **Breaking: Removed unused `Config.Email` and `StoredConfig.Email` fields**: Dropped the unread `Email` field from `costco.Config` and `costco.StoredConfig` (`pkg/costco/options.go`) and stopped prompting for email in `costco-cli -cmd setup` (`cmd/costco-cli/setup.go`). Existing `~/.costco/config.json` files containing a legacy `"email"` JSON key continue to load without error (unknown fields are ignored by `encoding/json`).
+
+### Fixed
+- **Applied `DefaultWarehouse` (`"847"`) default**: `NewClient` (`pkg/costco/client.go`) now trims `Config.WarehouseNumber` and defaults empty or whitespace-only values to `DefaultWarehouse` (`"847"`), so GraphQL requests such as `GetOnlineOrders` no longer send `""` when `WarehouseNumber` is omitted. Updated `cmd/costco-cli/setup.go` to use `costco.DefaultWarehouse` instead of a hardcoded `"847"` literal.
+
+[0.5.0]: https://github.com/eshaffer321/costco-go/compare/v0.4.3...v0.5.0
+
 ## [0.4.3] - 2026-12-13
 
 ### Fixed
