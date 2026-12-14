@@ -26,70 +26,75 @@ func tokenJSON(t *testing.T, exp int64) string {
 		buildImportTestJWT(exp))
 }
 
-func withTempConfig(t *testing.T) {
+func withTempConfig(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("COSTCO_TEST_CONFIG_PATH", filepath.Join(dir, ".costco"))
+	dir := filepath.Join(t.TempDir(), ".costco")
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", dir)
+	return dir
 }
 
 func TestImportTokens_Success(t *testing.T) {
-	withTempConfig(t)
+	configDir := withTempConfig(t)
 
 	exp := time.Now().Add(15 * time.Minute).Unix()
 	in := strings.NewReader(tokenJSON(t, exp))
 	var out bytes.Buffer
 
-	err := importTokens(in, &out)
+	err := importTokens(in, configDir, &out)
 	require.NoError(t, err)
-	assert.Contains(t, out.String(), "✓ Tokens saved")
+	assert.Contains(t, out.String(), "✓ Tokens saved to "+filepath.Join(configDir, "tokens.json"))
+	assert.NotContains(t, out.String(), "~/.costco/")
 	assert.Contains(t, out.String(), "ID token valid until")
 	assert.Contains(t, out.String(), "Refresh token valid until")
 }
 
 func TestImportTokens_InvalidJSON(t *testing.T) {
-	withTempConfig(t)
+	configDir := withTempConfig(t)
 
 	in := strings.NewReader("not json at all")
 	var out bytes.Buffer
 
-	err := importTokens(in, &out)
+	err := importTokens(in, configDir, &out)
 	assert.ErrorContains(t, err, "parsing JSON")
 }
 
 func TestImportTokens_MissingIDToken(t *testing.T) {
-	withTempConfig(t)
+	configDir := withTempConfig(t)
 
 	in := strings.NewReader(`{"refresh_token":"abc","refresh_token_expires_in":7776000}`)
 	var out bytes.Buffer
 
-	err := importTokens(in, &out)
+	err := importTokens(in, configDir, &out)
 	assert.ErrorContains(t, err, "id_token")
 }
 
 func TestImportTokens_MissingRefreshToken(t *testing.T) {
-	withTempConfig(t)
+	configDir := withTempConfig(t)
 
 	exp := time.Now().Add(15 * time.Minute).Unix()
 	json := fmt.Sprintf(`{"id_token":%q,"refresh_token_expires_in":7776000}`, buildImportTestJWT(exp))
 	in := strings.NewReader(json)
 	var out bytes.Buffer
 
-	err := importTokens(in, &out)
+	err := importTokens(in, configDir, &out)
 	assert.ErrorContains(t, err, "refresh_token")
 }
 
-func TestImportTokens_WritesToDisk(t *testing.T) {
-	dir := t.TempDir()
-	configDir := filepath.Join(dir, ".costco")
-	t.Setenv("COSTCO_TEST_CONFIG_PATH", configDir)
+func TestImportTokens_WritesToTargetDirOnly(t *testing.T) {
+	defaultDir := withTempConfig(t)
+	accountDir := filepath.Join(defaultDir, "accounts", "spouse")
 
 	exp := time.Now().Add(15 * time.Minute).Unix()
 	in := strings.NewReader(tokenJSON(t, exp))
 	var out bytes.Buffer
 
-	require.NoError(t, importTokens(in, &out))
-	_, err := os.Stat(filepath.Join(configDir, "tokens.json"))
-	assert.NoError(t, err, "tokens.json should exist on disk after import")
+	require.NoError(t, importTokens(in, accountDir, &out))
+	_, err := os.Stat(filepath.Join(accountDir, "tokens.json"))
+	assert.NoError(t, err, "tokens.json should exist in target dir after import")
+	assert.Contains(t, out.String(), filepath.Join(accountDir, "tokens.json"))
+
+	_, defaultErr := os.Stat(filepath.Join(defaultDir, "tokens.json"))
+	assert.True(t, os.IsNotExist(defaultErr), "default tokens.json must remain untouched")
 }
 
 func TestEditTokenJSON_ReturnsFileContentsWrittenByEditor(t *testing.T) {
@@ -115,29 +120,36 @@ func TestEditTokenJSON_PropagatesEditorError(t *testing.T) {
 }
 
 func TestRunImportTokensFromFile_Success(t *testing.T) {
-	withTempConfig(t)
+	defaultDir := withTempConfig(t)
+	targetDir := filepath.Join(defaultDir, "accounts", "spouse")
 
 	exp := time.Now().Add(15 * time.Minute).Unix()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "token.json")
 	require.NoError(t, os.WriteFile(path, []byte(tokenJSON(t, exp)), 0o600))
 
-	err := runImportTokensFromFile(path)
+	var out bytes.Buffer
+	err := runImportTokensFromFile(path, targetDir, &out)
 	require.NoError(t, err)
+	assert.Contains(t, out.String(), filepath.Join(targetDir, "tokens.json"))
 
-	_, statErr := os.Stat(filepath.Join(os.Getenv("COSTCO_TEST_CONFIG_PATH"), "tokens.json"))
+	_, statErr := os.Stat(filepath.Join(targetDir, "tokens.json"))
 	assert.NoError(t, statErr)
+
+	_, defaultErr := os.Stat(filepath.Join(defaultDir, "tokens.json"))
+	assert.True(t, os.IsNotExist(defaultErr))
 }
 
 func TestRunImportTokensFromFile_MissingFile(t *testing.T) {
-	withTempConfig(t)
+	configDir := withTempConfig(t)
 
-	err := runImportTokensFromFile(filepath.Join(t.TempDir(), "does-not-exist.json"))
+	var out bytes.Buffer
+	err := runImportTokensFromFile(filepath.Join(t.TempDir(), "does-not-exist.json"), configDir, &out)
 	assert.ErrorContains(t, err, "reading token file")
 }
 
 func TestRunImportTokensInteractive_Success(t *testing.T) {
-	withTempConfig(t)
+	configDir := withTempConfig(t)
 
 	exp := time.Now().Add(15 * time.Minute).Unix()
 	want := tokenJSON(t, exp)
@@ -148,19 +160,20 @@ func TestRunImportTokensInteractive_Success(t *testing.T) {
 	var out bytes.Buffer
 	waitIn := strings.NewReader("\n")
 
-	err := runImportTokensInteractive(&out, waitIn, fakeEdit, nil)
+	err := runImportTokensInteractive(&out, waitIn, configDir, fakeEdit, nil)
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Press Enter when you're ready to open the editor")
-	assert.Contains(t, out.String(), "✓ Tokens saved")
+	assert.Contains(t, out.String(), "✓ Tokens saved to "+filepath.Join(configDir, "tokens.json"))
 }
 
 func TestRunImportTokensInteractive_EditError(t *testing.T) {
+	configDir := withTempConfig(t)
 	fakeEdit := func(runEditor func(string) error) ([]byte, error) {
 		return nil, fmt.Errorf("editor blew up")
 	}
 
 	var out bytes.Buffer
-	err := runImportTokensInteractive(&out, strings.NewReader("\n"), fakeEdit, nil)
+	err := runImportTokensInteractive(&out, strings.NewReader("\n"), configDir, fakeEdit, nil)
 	assert.ErrorContains(t, err, "editor blew up")
 }
 

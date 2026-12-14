@@ -13,6 +13,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2579,4 +2582,539 @@ func TestGetOnlineOrders_WarehouseNumberSentInGraphQLRequest(t *testing.T) {
 			assert.Equal(t, tc.wantWarehouse, capturedWarehouse)
 		})
 	}
+}
+
+func TestNewClient_ConfigDir(t *testing.T) {
+	t.Run("explicit ConfigDir loads tokens exclusively from custom dir", func(t *testing.T) {
+		defaultDir := t.TempDir()
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+		customDir := t.TempDir()
+
+		defaultID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+		customID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+
+		require.NoError(t, SaveTokensToDir(defaultDir, &StoredTokens{
+			IDToken:      defaultID,
+			RefreshToken: "default-refresh",
+			TokenExpiry:  time.Now().Add(1 * time.Hour),
+		}))
+		require.NoError(t, SaveTokensToDir(customDir, &StoredTokens{
+			IDToken:      customID,
+			RefreshToken: "custom-refresh",
+			TokenExpiry:  time.Now().Add(2 * time.Hour),
+		}))
+
+		client := NewClient(Config{
+			ConfigDir: customDir,
+		})
+
+		require.NotNil(t, client.token)
+		assert.Equal(t, filepath.Clean(customDir), client.configDir)
+		assert.Equal(t, customID, client.token.IDToken)
+		assert.Equal(t, "custom-refresh", client.token.RefreshToken)
+	})
+
+	t.Run("explicit ConfigDir preserves meaningful trailing space distinct from sibling", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from directory names")
+		}
+		parent := t.TempDir()
+		dirWithSpace := filepath.Join(parent, "account ")
+		siblingDir := filepath.Join(parent, "account")
+
+		spaceID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+		siblingID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+		require.NoError(t, SaveTokensToDir(dirWithSpace, &StoredTokens{
+			IDToken:      spaceID,
+			RefreshToken: "space-refresh",
+			TokenExpiry:  time.Now().Add(2 * time.Hour),
+		}))
+		require.NoError(t, SaveTokensToDir(siblingDir, &StoredTokens{
+			IDToken:      siblingID,
+			RefreshToken: "sibling-refresh",
+			TokenExpiry:  time.Now().Add(1 * time.Hour),
+		}))
+
+		client := NewClient(Config{ConfigDir: dirWithSpace})
+		assert.Equal(t, dirWithSpace, client.configDir)
+		require.NotNil(t, client.token)
+		assert.Equal(t, spaceID, client.token.IDToken)
+		assert.Equal(t, "space-refresh", client.token.RefreshToken)
+	})
+
+	t.Run("explicit ConfigDir with no tokens does not fall back to default dir", func(t *testing.T) {
+		defaultDir := t.TempDir()
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+		emptyCustomDir := t.TempDir()
+
+		require.NoError(t, SaveTokensToDir(defaultDir, &StoredTokens{
+			IDToken:      generateTestJWT(time.Now().Add(1 * time.Hour).Unix()),
+			RefreshToken: "default-refresh",
+			TokenExpiry:  time.Now().Add(1 * time.Hour),
+		}))
+
+		client := NewClient(Config{
+			ConfigDir: emptyCustomDir,
+		})
+
+		assert.Equal(t, filepath.Clean(emptyCustomDir), client.configDir)
+		assert.Nil(t, client.token)
+	})
+
+	t.Run("empty or whitespace ConfigDir respects COSTCO_TEST_CONFIG_PATH", func(t *testing.T) {
+		defaultDir := t.TempDir()
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+
+		defaultID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+		require.NoError(t, SaveTokensToDir(defaultDir, &StoredTokens{
+			IDToken:      defaultID,
+			RefreshToken: "default-refresh",
+			TokenExpiry:  time.Now().Add(1 * time.Hour),
+		}))
+
+		for _, dir := range []string{"", "   \t "} {
+			client := NewClient(Config{ConfigDir: dir})
+			assert.Equal(t, defaultDir, client.configDir)
+			require.NotNil(t, client.token)
+			assert.Equal(t, defaultID, client.token.IDToken)
+		}
+	})
+
+	t.Run("empty ConfigDir falls back to HOME/.costco when env var is unset", func(t *testing.T) {
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
+
+		expectedDir := filepath.Join(fakeHome, configDir)
+		homeID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+		require.NoError(t, SaveTokensToDir(expectedDir, &StoredTokens{
+			IDToken:      homeID,
+			RefreshToken: "home-refresh",
+			TokenExpiry:  time.Now().Add(1 * time.Hour),
+		}))
+
+		client := NewClient(Config{})
+		assert.Equal(t, expectedDir, client.configDir)
+		require.NotNil(t, client.token)
+		assert.Equal(t, homeID, client.token.IDToken)
+	})
+}
+
+func TestClient_ConcurrentRefreshIsolatedConfigDirs(t *testing.T) {
+	defaultDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+
+	// Seed default dir with sentinel tokens that must remain completely untouched.
+	sentinelTokens := &StoredTokens{
+		IDToken:               "sentinel-default-id",
+		RefreshToken:          "sentinel-default-refresh",
+		TokenExpiry:           time.Now().Add(2 * time.Hour),
+		RefreshTokenExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+	}
+	require.NoError(t, SaveTokensToDir(defaultDir, sentinelTokens))
+	sentinelRawBefore, err := os.ReadFile(filepath.Join(defaultDir, tokenFile))
+	require.NoError(t, err)
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	expiredID := generateTestJWT(time.Now().Add(-1 * time.Hour).Unix())
+	require.NoError(t, SaveTokensToDir(dirA, &StoredTokens{
+		IDToken:               expiredID,
+		RefreshToken:          "old-refresh-A",
+		TokenExpiry:           time.Now().Add(-1 * time.Hour),
+		RefreshTokenExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+	}))
+	require.NoError(t, SaveTokensToDir(dirB, &StoredTokens{
+		IDToken:               expiredID,
+		RefreshToken:          "old-refresh-B",
+		TokenExpiry:           time.Now().Add(-1 * time.Hour),
+		RefreshTokenExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+	}))
+
+	newIDA := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+	newIDB := generateTestJWT(time.Now().Add(3 * time.Hour).Unix())
+
+	// Barrier ensures both clients' refresh HTTP calls overlap concurrently.
+	bothRefreshesStarted := make(chan struct{})
+	var startedCount atomic.Int32
+
+	makeTransport := func(wantOldRefresh, returnID, returnRefresh string) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+				bodyBytes, readErr := io.ReadAll(req.Body)
+				if readErr != nil {
+					return nil, readErr
+				}
+				values, parseErr := url.ParseQuery(string(bodyBytes))
+				if parseErr != nil {
+					return nil, parseErr
+				}
+				if got := values.Get("refresh_token"); got != wantOldRefresh {
+					return nil, fmt.Errorf("unexpected refresh_token: got %q, want %q", got, wantOldRefresh)
+				}
+
+				if startedCount.Add(1) == 2 {
+					close(bothRefreshesStarted)
+				}
+				select {
+				case <-bothRefreshesStarted:
+				case <-time.After(2 * time.Second):
+					return nil, fmt.Errorf("timed out waiting for concurrent refresh barrier")
+				}
+
+				respBytes, marshalErr := json.Marshal(TokenResponse{
+					IDToken:               returnID,
+					TokenType:             "Bearer",
+					RefreshToken:          returnRefresh,
+					RefreshTokenExpiresIn: 7776000,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				}, nil
+			}
+
+			if gotAuth := req.Header.Get(HeaderAuthorization); gotAuth != "Bearer "+returnID {
+				return nil, fmt.Errorf("unexpected auth header: got %q, want %q", gotAuth, "Bearer "+returnID)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+			}, nil
+		})
+	}
+
+	clientA := NewClient(Config{ConfigDir: dirA})
+	clientA.httpClient = &http.Client{Transport: makeTransport("old-refresh-A", newIDA, "new-refresh-A")}
+
+	clientB := NewClient(Config{ConfigDir: dirB})
+	clientB.httpClient = &http.Client{Transport: makeTransport("old-refresh-B", newIDB, "new-refresh-B")}
+
+	const workersPerClient = 4
+	errCh := make(chan error, workersPerClient*2)
+	var wg sync.WaitGroup
+
+	for range workersPerClient {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, callErr := clientA.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+			errCh <- callErr
+		}()
+		go func() {
+			defer wg.Done()
+			_, callErr := clientB.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+			errCh <- callErr
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for callErr := range errCh {
+		require.NoError(t, callErr)
+	}
+
+	// Verify each directory received ONLY its own refreshed tokens.
+	storedA, err := LoadTokensFromDir(dirA)
+	require.NoError(t, err)
+	require.NotNil(t, storedA)
+	assert.Equal(t, newIDA, storedA.IDToken)
+	assert.Equal(t, "new-refresh-A", storedA.RefreshToken)
+
+	storedB, err := LoadTokensFromDir(dirB)
+	require.NoError(t, err)
+	require.NotNil(t, storedB)
+	assert.Equal(t, newIDB, storedB.IDToken)
+	assert.Equal(t, "new-refresh-B", storedB.RefreshToken)
+
+	// Verify default directory was never touched.
+	sentinelRawAfter, err := os.ReadFile(filepath.Join(defaultDir, tokenFile))
+	require.NoError(t, err)
+	assert.Equal(t, string(sentinelRawBefore), string(sentinelRawAfter))
+}
+
+func TestClient_RefreshUsesStoredConfigDirNotGlobalEnv(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", dir1)
+
+	require.NoError(t, SaveTokensToDir(dir1, &StoredTokens{
+		IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+		RefreshToken: "old-refresh-1",
+		TokenExpiry:  time.Now().Add(-1 * time.Hour),
+	}))
+
+	client := NewClient(Config{})
+
+	// Mutate COSTCO_TEST_CONFIG_PATH after client construction; refresh must still
+	// persist to dir1 (pinned on client.configDir), not dir2.
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", dir2)
+
+	newID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+				respBytes, marshalErr := json.Marshal(TokenResponse{
+					IDToken:               newID,
+					TokenType:             "Bearer",
+					RefreshToken:          "new-refresh-1",
+					RefreshTokenExpiresIn: 7776000,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+			}, nil
+		}),
+	}
+
+	_, err := client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+
+	stored1, err := LoadTokensFromDir(dir1)
+	require.NoError(t, err)
+	require.NotNil(t, stored1)
+	assert.Equal(t, newID, stored1.IDToken)
+	assert.Equal(t, "new-refresh-1", stored1.RefreshToken)
+
+	stored2, err := LoadTokensFromDir(dir2)
+	require.NoError(t, err)
+	assert.Nil(t, stored2)
+}
+
+func TestClient_ResolveConfigDirFallbackForStructLiteral(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "account ")
+	c := &Client{config: Config{ConfigDir: customDir}}
+	got, err := c.resolveConfigDir()
+	require.NoError(t, err)
+	want, err := filepath.Abs(customDir)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
+func TestClient_RelativeConfigDirPinnedAcrossChdir(t *testing.T) {
+	workA := t.TempDir()
+	workB := t.TempDir()
+	accountA := filepath.Join(workA, "account")
+	accountB := filepath.Join(workB, "account")
+
+	// Seed expired token in workA/account and construct client with relative ConfigDir while in workA.
+	require.NoError(t, SaveTokensToDir(accountA, &StoredTokens{
+		IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+		RefreshToken: "old-relative-refresh",
+		TokenExpiry:  time.Now().Add(-1 * time.Hour),
+	}))
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workA))
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	client := NewClient(Config{ConfigDir: "account"})
+	cwdA, err := os.Getwd()
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(cwdA, "account"), client.configDir)
+	require.NotNil(t, client.token)
+	assert.Equal(t, "old-relative-refresh", client.token.RefreshToken)
+
+	// Switch working directory to workB before token refresh.
+	require.NoError(t, os.Chdir(workB))
+
+	newID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+				respBytes, marshalErr := json.Marshal(TokenResponse{
+					IDToken:               newID,
+					TokenType:             "Bearer",
+					RefreshToken:          "new-relative-refresh",
+					RefreshTokenExpiresIn: 7776000,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+			}, nil
+		}),
+	}
+
+	_, err = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+
+	// Refreshed token must be saved in workA/account, never redirected to workB/account.
+	storedA, err := LoadTokensFromDir(accountA)
+	require.NoError(t, err)
+	require.NotNil(t, storedA)
+	assert.Equal(t, newID, storedA.IDToken)
+	assert.Equal(t, "new-relative-refresh", storedA.RefreshToken)
+
+	storedB, err := LoadTokensFromDir(accountB)
+	require.NoError(t, err)
+	assert.Nil(t, storedB)
+}
+
+func TestClient_ConfigDirErrDoesNotFallBackToDefault(t *testing.T) {
+	defaultDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	c := &Client{
+		config:       Config{ConfigDir: "relative-dir"},
+		configDirErr: errors.New("getwd failed"),
+		logger:       logger,
+	}
+	dir, err := c.resolveConfigDir()
+	assert.ErrorContains(t, err, "getwd failed")
+	assert.Empty(t, dir)
+
+	// commitRefreshedToken must log a warning and leave defaultDir untouched when configDirErr is set.
+	newID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+	err = c.commitRefreshedToken(context.Background(), 0, &TokenResponse{
+		IDToken:               newID,
+		RefreshToken:          "refreshed",
+		RefreshTokenExpiresIn: 3600,
+	}, time.Now().Add(1*time.Hour))
+	require.NoError(t, err)
+	assert.Contains(t, logBuf.String(), "failed to save refreshed tokens")
+	assert.Contains(t, logBuf.String(), "getwd failed")
+
+	defaultTokens, loadErr := LoadTokensFromDir(defaultDir)
+	require.NoError(t, loadErr)
+	assert.Nil(t, defaultTokens)
+}
+
+func TestClient_CommitRefreshedTokenLogsWarnOnSaveFailure(t *testing.T) {
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0600))
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	c := NewClient(Config{
+		ConfigDir: blockingFile,
+		Logger:    logger,
+	})
+
+	newID := generateTestJWT(time.Now().Add(1 * time.Hour).Unix())
+	err := c.commitRefreshedToken(context.Background(), 0, &TokenResponse{
+		IDToken:               newID,
+		RefreshToken:          "refreshed",
+		RefreshTokenExpiresIn: 3600,
+	}, time.Now().Add(1*time.Hour))
+	require.NoError(t, err)
+	assert.Contains(t, logBuf.String(), "failed to save refreshed tokens")
+}
+
+func TestClient_ResolveConfigDirDefaultFallbackForStructLiteral(t *testing.T) {
+	defaultDir := t.TempDir()
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", defaultDir)
+
+	c := &Client{}
+	got, err := c.resolveConfigDir()
+	require.NoError(t, err)
+	want, err := filepath.Abs(defaultDir)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
+func TestClient_DotConfigDirPreservesTrailingSpaceDirectoryName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces from directory names")
+	}
+	parent := t.TempDir()
+	dirWithSpace := filepath.Join(parent, "account ")
+	siblingDir := filepath.Join(parent, "account")
+
+	require.NoError(t, SaveTokensToDir(dirWithSpace, &StoredTokens{
+		IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+		RefreshToken: "space-dir-old-refresh",
+		TokenExpiry:  time.Now().Add(-1 * time.Hour),
+	}))
+	require.NoError(t, SaveTokensToDir(siblingDir, &StoredTokens{
+		IDToken:      "sibling-id",
+		RefreshToken: "sibling-refresh",
+		TokenExpiry:  time.Now().Add(2 * time.Hour),
+	}))
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(dirWithSpace))
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	client := NewClient(Config{ConfigDir: "."})
+	require.NotNil(t, client.token)
+	assert.Equal(t, "space-dir-old-refresh", client.token.RefreshToken)
+
+	newID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+				respBytes, marshalErr := json.Marshal(TokenResponse{
+					IDToken:               newID,
+					TokenType:             "Bearer",
+					RefreshToken:          "space-dir-new-refresh",
+					RefreshTokenExpiresIn: 7776000,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+			}, nil
+		}),
+	}
+
+	_, err = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+
+	storedSpace, err := LoadTokensFromDir(dirWithSpace)
+	require.NoError(t, err)
+	require.NotNil(t, storedSpace)
+	assert.Equal(t, newID, storedSpace.IDToken)
+	assert.Equal(t, "space-dir-new-refresh", storedSpace.RefreshToken)
+
+	storedSibling, err := LoadTokensFromDir(siblingDir)
+	require.NoError(t, err)
+	require.NotNil(t, storedSibling)
+	assert.Equal(t, "sibling-id", storedSibling.IDToken)
+	assert.Equal(t, "sibling-refresh", storedSibling.RefreshToken)
 }

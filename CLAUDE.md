@@ -14,9 +14,10 @@ Authentication uses browser token import with automatic token refresh:
 ```bash
 costco-cli -cmd import-token
 # Opens $EDITOR (or pass -token-file / pipe OAuth token JSON via stdin)
+# For multiple logins, pass -account <name> (~/.costco/accounts/<name>) or -config-dir <dir>
 ```
 
-Imported tokens are persisted to `~/.costco/tokens.json` (0600 permissions) and automatically refreshed before expiry while the refresh token remains valid (~90 days).
+Imported tokens are persisted to `~/.costco/tokens.json` (or the configured `ConfigDir`, with `0700` dir / `0600` file permissions) and automatically refreshed before expiry while the refresh token remains valid (~90 days).
 
 ## Project Structure
 
@@ -30,7 +31,7 @@ costco-go/
 ├── pkg/costco/               # Core library package
 │   ├── analytics.go          # Analytics response types
 │   ├── client.go             # Main client, token refresh, and GraphQL execution
-│   ├── config.go             # Config and token persistence (~/.costco/)
+│   ├── config.go             # Config and token persistence (default ~/.costco/ and *FromDir/*ToDir/*InDir helpers)
 │   ├── constants.go          # API constants, endpoints, and library version
 │   ├── errors.go             # Typed auth errors (ErrAuth, AuthError) and HTTP error formatting
 │   ├── graphql.go            # GraphQL request/response and variable types
@@ -380,7 +381,8 @@ func TestReceiptItem_ProcessingWorkflow(t *testing.T) { ... }
 
 The client uses Azure AD B2C OAuth2/OIDC tokens:
 - Initial tokens are imported from a browser session via `costco-cli -cmd import-token` (password grant was removed in v0.3.11)
-- Persists ID token and refresh token to `~/.costco/tokens.json` (0600 permissions)
+- Persists ID token and refresh token to `Config.ConfigDir` (default `~/.costco/tokens.json`, `0700` dir / `0600` file permissions via atomic temp-file rename)
+- Directory-scoped helpers (`DefaultConfigDir`, `LoadConfigFromDir`, `SaveConfigToDir`, `LoadTokensFromDir`, `SaveTokensToDir`, `ClearTokensInDir`, `GetConfigInfoForDir`) keep `pkg/costco` path-oriented while CLI `-account <name>` maps validated names (`^[a-zA-Z0-9_-]+$`) to `~/.costco/accounts/<name>`
 - Automatically refreshes expired ID tokens before expiry using the stored refresh token
 - Thread-safe, singleflight token refresh with mutex locks and context propagation
 

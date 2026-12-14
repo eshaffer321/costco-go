@@ -5,25 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/eshaffer321/costco-go/pkg/costco"
 )
 
-func setupCredentials() error {
-	return setupCredentialsWithIO(os.Stdin, os.Stdout)
-}
-
-func setupCredentialsWithIO(in io.Reader, out io.Writer) error {
+func setupCredentialsWithIO(target cliTarget, in io.Reader, out io.Writer) error {
 	reader := bufio.NewReader(in)
 
 	// Load existing config if any
-	existingConfig, _ := costco.LoadConfig()
+	existingConfig, _ := costco.LoadConfigFromDir(target.configDir)
 
 	fmt.Fprintln(out, "Costco CLI Setup")
 	fmt.Fprintln(out, "================")
-	fmt.Fprintln(out, "Your configuration will be stored in ~/.costco/")
+	fmt.Fprintf(out, "Your configuration will be stored in %s\n", target.configDir)
 	fmt.Fprintln(out)
 
 	// Get warehouse
@@ -49,13 +45,13 @@ func setupCredentialsWithIO(in io.Reader, out io.Writer) error {
 		WarehouseNumber: warehouse,
 	}
 
-	if err := costco.SaveConfig(config); err != nil {
+	if err := costco.SaveConfigToDir(target.configDir, config); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 
-	fmt.Fprintln(out, "\n✓ Configuration saved to ~/.costco/config.json")
+	fmt.Fprintf(out, "\n✓ Configuration saved to %s\n", filepath.Join(target.configDir, "config.json"))
 	fmt.Fprintln(out, "\nSetup complete! Next, run:")
-	fmt.Fprintln(out, "  costco-cli -cmd import-token")
+	fmt.Fprintf(out, "  %s\n", target.commandHint("import-token"))
 	fmt.Fprintln(out, "\nThen log in to costco.com in your browser and paste the OAuth token response.")
 
 	return nil

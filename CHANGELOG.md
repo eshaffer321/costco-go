@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-14
+
+### Added
+- **Per-client `Config.ConfigDir` for multi-login support**: Added `ConfigDir string` to `costco.Config` (`pkg/costco/options.go`) and stored the resolved config directory on `Client` (`pkg/costco/client.go`). When empty or whitespace-only, `NewClient` preserves the existing `COSTCO_TEST_CONFIG_PATH` / `~/.costco` resolution. Token initialization and automatic refresh now read from and write back exclusively to the client's resolved directory via `LoadTokensFromDir` / `SaveTokensToDir`, enabling concurrent `Client` instances for separate Costco logins without clobbering `~/.costco/tokens.json`.
+- **Directory-scoped persistence helpers**: Exported `DefaultConfigDir`, `LoadConfigFromDir`, `SaveConfigToDir`, `LoadTokensFromDir`, `SaveTokensToDir`, `ClearTokensInDir`, and `GetConfigInfoForDir` in `pkg/costco/config.go` with `0700` directory / `0600` atomic file writes and `(nil, nil)` not-found semantics. Existing global helpers (`LoadConfig`, `SaveConfig`, `LoadTokens`, `SaveTokens`, `ClearTokens`, `GetConfigInfo`) remain unchanged and delegate to the dir-scoped helpers.
+- **CLI `-account` and `-config-dir` flags**: Added `-account <name>` (strictly validated against `^[a-zA-Z0-9_-]+$` to prevent path traversal, resolving to `~/.costco/accounts/<name>`) and `-config-dir <dir>` (mutually exclusive with `-account`) to `cmd/costco-cli` across `setup`, `import-token`, `info`, and API commands (`orders`, `receipts`, `receipt-detail`).
+
+### Changed
+- **Actual target paths in CLI output and hints**: Updated `costco-cli` `setup`, `import-token`, missing-config/token checks, and auth remediation hints to display the resolved config/token paths and preserve `-account` / `-config-dir` flags instead of printing hardcoded `~/.costco/...` strings.
+
+[0.6.0]: https://github.com/eshaffer321/costco-go/compare/v0.5.0...v0.6.0
+
 ## [0.5.0] - 2026-12-13
 
 ### Removed

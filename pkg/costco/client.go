@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -32,6 +33,8 @@ type refreshCall struct {
 type Client struct {
 	httpClient      *http.Client
 	config          Config
+	configDir       string
+	configDirErr    error
 	token           *TokenResponse
 	tokenExpiry     time.Time
 	tokenGen        uint64 // monotonic counter incremented on each committed token update; protected by mu
@@ -52,11 +55,13 @@ func (c *Client) getLogger() *slog.Logger {
 
 // NewClient creates a new Costco API client with the given configuration.
 // The client manages token refresh and GraphQL API operations.
-// If tokens exist in ~/.costco/tokens.json (imported via `costco-cli -cmd import-token`),
-// they are automatically loaded and refreshed before expiry.
+// If tokens exist in Config.ConfigDir (or ~/.costco/tokens.json when ConfigDir is empty,
+// imported via `costco-cli -cmd import-token`), they are automatically loaded and refreshed
+// before expiry.
 //
 // Configuration options:
 //   - WarehouseNumber: Warehouse number sent with online order queries (default: "847")
+//   - ConfigDir: Optional directory for loading and saving tokens.json (default: ~/.costco)
 //   - TokenRefreshBuffer: How early to refresh tokens before expiry (default: 5 minutes)
 //   - Logger: Optional slog.Logger for structured logging (default: silent mode)
 //
@@ -72,6 +77,26 @@ func NewClient(config Config) *Client {
 	config.WarehouseNumber = strings.TrimSpace(config.WarehouseNumber)
 	if config.WarehouseNumber == "" {
 		config.WarehouseNumber = DefaultWarehouse
+	}
+
+	var resolvedConfigDir string
+	var configDirErr error
+	if strings.TrimSpace(config.ConfigDir) != "" {
+		if absDir, err := filepath.Abs(config.ConfigDir); err != nil {
+			configDirErr = fmt.Errorf("resolving config directory %q: %w", config.ConfigDir, err)
+		} else {
+			resolvedConfigDir = absDir
+			config.ConfigDir = absDir
+		}
+	} else {
+		config.ConfigDir = ""
+		if defaultDir, err := getConfigPath(); err != nil {
+			configDirErr = err
+		} else if absDir, err := filepath.Abs(defaultDir); err != nil {
+			configDirErr = fmt.Errorf("resolving default config directory %q: %w", defaultDir, err)
+		} else {
+			resolvedConfigDir = absDir
+		}
 	}
 
 	if config.TokenRefreshBuffer == 0 {
@@ -90,21 +115,42 @@ func NewClient(config Config) *Client {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		config: config,
-		logger: logger,
+		config:       config,
+		configDir:    resolvedConfigDir,
+		configDirErr: configDirErr,
+		logger:       logger,
 	}
 
-	// Try to load existing tokens
-	if tokens, err := LoadTokens(); err == nil && tokens != nil {
-		client.token = &TokenResponse{
-			IDToken:      tokens.IDToken,
-			RefreshToken: tokens.RefreshToken,
+	// Try to load existing tokens from the resolved config directory
+	if configDirErr == nil && resolvedConfigDir != "" {
+		if tokens, err := LoadTokensFromDir(resolvedConfigDir); err == nil && tokens != nil {
+			client.token = &TokenResponse{
+				IDToken:      tokens.IDToken,
+				RefreshToken: tokens.RefreshToken,
+			}
+			client.tokenExpiry = tokens.TokenExpiry
+			logger.Info("token initialized from disk", slog.Time("token_expiry", client.tokenExpiry))
 		}
-		client.tokenExpiry = tokens.TokenExpiry
-		logger.Info("token initialized from disk", slog.Time("token_expiry", client.tokenExpiry))
 	}
 
 	return client
+}
+
+func (c *Client) resolveConfigDir() (string, error) {
+	if c.configDirErr != nil {
+		return "", c.configDirErr
+	}
+	if c.configDir != "" {
+		return c.configDir, nil
+	}
+	if strings.TrimSpace(c.config.ConfigDir) != "" {
+		return filepath.Abs(c.config.ConfigDir)
+	}
+	defaultDir, err := getConfigPath()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(defaultDir)
 }
 
 func (c *Client) calculateTokenExpiry(tokenString string) time.Time {
@@ -371,7 +417,10 @@ func (c *Client) commitRefreshedToken(ctx context.Context, startGen uint64, toke
 		RefreshTokenExpiresAt: time.Now().Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second),
 	}
 	c.getLogger().Debug("saving refreshed tokens to disk")
-	if err := SaveTokens(storedTokens); err != nil {
+	targetDir, err := c.resolveConfigDir()
+	if err != nil {
+		c.getLogger().Warn("failed to save refreshed tokens", slog.String("error", err.Error()))
+	} else if err := SaveTokensToDir(targetDir, storedTokens); err != nil {
 		c.getLogger().Warn("failed to save refreshed tokens", slog.String("error", err.Error()))
 	} else {
 		c.getLogger().Info("refreshed tokens saved successfully")

@@ -10,10 +10,13 @@ import (
 // Config holds the configuration for creating a new Costco client.
 // Authentication is done via tokens.
 // WarehouseNumber defaults to "847" (DefaultWarehouse) if empty or whitespace-only.
+// ConfigDir optionally overrides the directory used to load and persist tokens.json
+// (default: COSTCO_TEST_CONFIG_PATH if set, otherwise ~/.costco).
 // TokenRefreshBuffer controls how early tokens are refreshed (default: 5 minutes before expiry).
 // Logger is optional - if nil, all logs are silently discarded.
 type Config struct {
 	WarehouseNumber    string        // Default warehouse number (default: "847")
+	ConfigDir          string        // Optional config/token directory (default: ~/.costco)
 	TokenRefreshBuffer time.Duration // How early to refresh tokens before expiry (default: 5min)
 	Logger             *slog.Logger  // Optional structured logger (nil = silent)
 }

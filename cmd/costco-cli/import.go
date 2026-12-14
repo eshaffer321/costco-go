@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	"github.com/eshaffer321/costco-go/pkg/costco"
 )
@@ -21,7 +22,7 @@ func printImportInstructions(out io.Writer) {
 	fmt.Fprintln(out)
 }
 
-func processTokenJSON(data []byte, out io.Writer) error {
+func processTokenJSON(data []byte, configDir string, out io.Writer) error {
 	var resp costco.TokenResponse
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return fmt.Errorf("parsing JSON: %w\n\nMake sure you copied the Response body (not the Headers)", err)
@@ -32,18 +33,18 @@ func processTokenJSON(data []byte, out io.Writer) error {
 		return err
 	}
 
-	if err = costco.SaveTokens(tokens); err != nil {
+	if err = costco.SaveTokensToDir(configDir, tokens); err != nil {
 		return fmt.Errorf("saving tokens: %w", err)
 	}
 
-	fmt.Fprintln(out, "✓ Tokens saved to ~/.costco/tokens.json")
+	fmt.Fprintf(out, "✓ Tokens saved to %s\n", filepath.Join(configDir, "tokens.json"))
 	fmt.Fprintf(out, "  ID token valid until:      %s\n", tokens.TokenExpiry.Format("2006-01-02 15:04:05 MST"))
 	fmt.Fprintf(out, "  Refresh token valid until: %s\n", tokens.RefreshTokenExpiresAt.Format("2006-01-02 15:04:05 MST"))
 	return nil
 }
 
 // importTokens reads token JSON from in (e.g. piped stdin) and imports it.
-func importTokens(in io.Reader, out io.Writer) error {
+func importTokens(in io.Reader, configDir string, out io.Writer) error {
 	fmt.Fprintln(out, "Paste the JSON response from the Costco token endpoint, then press Ctrl+D:")
 	fmt.Fprintln(out)
 	printImportInstructions(out)
@@ -53,7 +54,7 @@ func importTokens(in io.Reader, out io.Writer) error {
 		return fmt.Errorf("reading input: %w", err)
 	}
 
-	return processTokenJSON(data, out)
+	return processTokenJSON(data, configDir, out)
 }
 
 // isInteractive reports whether f is attached to a terminal.
@@ -108,7 +109,7 @@ func runEditorCmd(path string) error {
 // runImportTokensInteractive prints instructions, waits for the user to
 // press Enter (so a full-screen editor doesn't wipe them out immediately),
 // then opens the editor and imports whatever was saved.
-func runImportTokensInteractive(out io.Writer, waitIn io.Reader, edit func(func(string) error) ([]byte, error), runEditor func(string) error) error {
+func runImportTokensInteractive(out io.Writer, waitIn io.Reader, configDir string, edit func(func(string) error) ([]byte, error), runEditor func(string) error) error {
 	fmt.Fprintln(out, "This will open your editor to paste the token JSON (set $EDITOR to choose one; defaults to vi).")
 	fmt.Fprintln(out)
 	printImportInstructions(out)
@@ -120,23 +121,24 @@ func runImportTokensInteractive(out io.Writer, waitIn io.Reader, edit func(func(
 		return err
 	}
 
-	return processTokenJSON(data, out)
+	return processTokenJSON(data, configDir, out)
 }
 
-func runImportTokens() error {
-	// If a file path was given, or stdin is piped (not a terminal), read
-	// straight from stdin - this keeps scripted/non-interactive usage working.
-	if !isInteractive(os.Stdin) {
-		return importTokens(os.Stdin, os.Stdout)
+func runImportTokens(configDir string, in io.Reader, out io.Writer) error {
+	// If stdin is piped (not a terminal), read straight from stdin -
+	// this keeps scripted/non-interactive usage working.
+	inFile, isFile := in.(*os.File)
+	if !isFile || !isInteractive(inFile) {
+		return importTokens(in, configDir, out)
 	}
 
-	return runImportTokensInteractive(os.Stdout, os.Stdin, editTokenJSON, runEditorCmd)
+	return runImportTokensInteractive(out, in, configDir, editTokenJSON, runEditorCmd)
 }
 
-func runImportTokensFromFile(path string) error {
+func runImportTokensFromFile(path, configDir string, out io.Writer) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading token file: %w", err)
 	}
-	return processTokenJSON(data, os.Stdout)
+	return processTokenJSON(data, configDir, out)
 }
