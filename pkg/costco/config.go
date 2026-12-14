@@ -38,11 +38,10 @@ func getConfigPath() (string, error) {
 }
 
 func normalizeConfigDir(dir string) (string, error) {
-	trimmed := strings.TrimSpace(dir)
-	if trimmed == "" {
+	if strings.TrimSpace(dir) == "" {
 		return "", fmt.Errorf("config directory must not be empty")
 	}
-	return filepath.Clean(trimmed), nil
+	return filepath.Clean(dir), nil
 }
 
 func ensureDir(dir string) error {

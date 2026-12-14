@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2962,4 +2963,77 @@ func TestClient_ConfigDirErrDoesNotFallBackToDefault(t *testing.T) {
 	dir, err := c.resolveConfigDir()
 	assert.ErrorContains(t, err, "getwd failed")
 	assert.Empty(t, dir)
+}
+
+func TestClient_DotConfigDirPreservesTrailingSpaceDirectoryName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces from directory names")
+	}
+	parent := t.TempDir()
+	dirWithSpace := filepath.Join(parent, "account ")
+	siblingDir := filepath.Join(parent, "account")
+
+	require.NoError(t, SaveTokensToDir(dirWithSpace, &StoredTokens{
+		IDToken:      generateTestJWT(time.Now().Add(-1 * time.Hour).Unix()),
+		RefreshToken: "space-dir-old-refresh",
+		TokenExpiry:  time.Now().Add(-1 * time.Hour),
+	}))
+	require.NoError(t, SaveTokensToDir(siblingDir, &StoredTokens{
+		IDToken:      "sibling-id",
+		RefreshToken: "sibling-refresh",
+		TokenExpiry:  time.Now().Add(2 * time.Hour),
+	}))
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(dirWithSpace))
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	client := NewClient(Config{ConfigDir: "."})
+	require.NotNil(t, client.token)
+	assert.Equal(t, "space-dir-old-refresh", client.token.RefreshToken)
+
+	newID := generateTestJWT(time.Now().Add(2 * time.Hour).Unix())
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/oauth2/v2.0/token") {
+				respBytes, marshalErr := json.Marshal(TokenResponse{
+					IDToken:               newID,
+					TokenType:             "Bearer",
+					RefreshToken:          "space-dir-new-refresh",
+					RefreshTokenExpiresIn: 7776000,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"receiptsWithCounts":{"inWarehouse":1,"receipts":[]}}}`)),
+			}, nil
+		}),
+	}
+
+	_, err = client.GetReceipts(context.Background(), "1/01/2025", "1/31/2025", "all", "all")
+	require.NoError(t, err)
+
+	storedSpace, err := LoadTokensFromDir(dirWithSpace)
+	require.NoError(t, err)
+	require.NotNil(t, storedSpace)
+	assert.Equal(t, newID, storedSpace.IDToken)
+	assert.Equal(t, "space-dir-new-refresh", storedSpace.RefreshToken)
+
+	storedSibling, err := LoadTokensFromDir(siblingDir)
+	require.NoError(t, err)
+	require.NotNil(t, storedSibling)
+	assert.Equal(t, "sibling-id", storedSibling.IDToken)
+	assert.Equal(t, "sibling-refresh", storedSibling.RefreshToken)
 }
