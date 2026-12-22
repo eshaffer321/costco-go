@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "files": {
+    ".coderabbit.yaml": "sha256:9eeea66b52bc0661af724a35c4da743434a89c23a1b4c74045a079456107aa4f",
+    ".greptile/config.json": "sha256:0ae9b01e37d9cf51df42cea11a004685eca030d6de24cb6ac51b3a7f524eda13"
+  }
+}
