@@ -1,0 +1,62 @@
+schema_version = 1
+
+# Optional: select a repo-specific subset/order of profile IDs defined in your
+# trusted user config (~/.config/secondchair/config.toml).
+# [local]
+# profiles = ["coderabbit-cli", "claude"]
+
+[state]
+variable_name = "SECONDCHAIR_STATE"
+max_bytes = 44000
+reserve_headroom_bytes = 2048
+ledger_ttl_days = 30
+max_ledger_entries = 200
+
+[routing]
+sticky_pr_provider = true
+timeout_seconds = 300
+hard_timeout_seconds = 900
+timeout_breaker_threshold = 3
+timeout_cooldown_minutes = 30
+comment_marker_idempotency = true
+trusted_marker_authors = []
+post_exhausted_comment = false
+github_api_base_url = "https://api.github.com"
+github_api_version = "2026-03-10"
+max_github_pages = 5
+
+[triggers.dispatch]
+on_open = true
+on_synchronize = true
+on_reopened = false
+on_ready_for_review = true
+drafts = false
+forks = false
+ignore_authors = ["dependabot[bot]", "renovate[bot]"]
+ignore_labels = ["secondchair-ignore", "no-ai-review"]
+include_base_branches = []
+ignore_base_branches = []
+
+# Ordered PR providers (index 0 = highest priority).
+# v0.1 ships one trigger mode per vendor: CodeRabbit = comment, Greptile = REST API.
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+breaker_scope = "provider+author"
+cooldown_minutes_fallback = 60
+# check_name = "CodeRabbit"
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+post_comments = true
+tier = "base"
+monthly_cap = 50
+credits_per_dispatch = 1
+reset_day = 1
+cooldown_minutes_fallback = 60
